@@ -192,6 +192,10 @@ impl nanocode_agent_config::configuration::BuiltinFormats for AntigravityHarness
 }
 
 impl RuntimeBackend for AntigravityHarness {
+    fn supports_loop_guard(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> BackendId {
         BackendId::new(FAMILY)
     }
@@ -492,6 +496,7 @@ impl AntigravityHarness {
         )
         .with_root_session_id(root)
         .with_origin(lineage.origin)
+        .with_loop_guard(settings.loop_guard.clone())
         .with_spawn_factory(spec.spawn_factory.clone())
         .with_child_journal(durable.as_ref().map(|durable| durable.journal.clone()));
         let app_data = self

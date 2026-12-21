@@ -3,6 +3,7 @@
 pub use nanocode_agent::Agent;
 pub use nanocode_agent::hedge;
 pub use nanocode_agent::input::PromptMessage;
+pub use nanocode_agent::loop_guard;
 pub use nanocode_agent::{
     AgentEvents, AgentSessionContext, Capabilities, ClaudeModel, CostStatus, EstimatedUsdCost,
     ExecutionPolicyDisposition, ForkPoint, ForkRequest, GeminiTokens, HarnessFamily, Lineage,

@@ -1,6 +1,7 @@
 mod agent;
 mod error;
 mod harness;
+pub mod loop_guard;
 pub use nanocode_hedge as hedge;
 mod runtime_tools;
 pub mod session;

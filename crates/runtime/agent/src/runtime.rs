@@ -52,6 +52,15 @@ fn take_updates(slot: &UpdateSlot) -> Option<SubagentUpdates> {
 macro_rules! settings_methods {
     () => {
         #[must_use]
+        pub fn loop_guard(
+            mut self,
+            guard: Arc<dyn nanocode_agent_core::loop_guard::LoopGuard>,
+        ) -> Self {
+            self.data.settings.loop_guard = Some(guard);
+            self
+        }
+
+        #[must_use]
         pub fn instructions(mut self, instructions: impl Into<Arc<str>>) -> Self {
             self.data.settings.instructions = Some(instructions.into());
             self
@@ -832,12 +841,27 @@ fn backend_recipe(
     let defaults = runtime.clone();
     Arc::new(move |spec| {
         let mut settings = spec.settings;
+        if settings.loop_guard.is_none() {
+            settings.loop_guard = spec
+                .parent
+                .as_ref()
+                .and_then(AgentHandle::shared_loop_guard);
+        }
         if settings.instructions.is_none() {
             settings.instructions = defaults
                 .model_instructions
                 .iter()
                 .find(|(model, _)| *model == spec.model)
                 .map(|(_, instructions)| Arc::clone(instructions));
+        }
+        if (settings.loop_guard.is_some() || defaults.loop_guard.is_some())
+            && !backend.supports_loop_guard()
+        {
+            return Box::pin(async {
+                Err(NanocodeError::UnsupportedCapability {
+                    capability: "native_loop_guard",
+                })
+            });
         }
         backend.build(RuntimeRequest {
             request: HarnessRequest {
@@ -2008,6 +2032,14 @@ impl<B> SpawnBuilder<'_, B> {
 
     pub fn instructions(mut self, instructions: impl Into<Arc<str>>) -> Self {
         self.settings.instructions = Some(instructions.into());
+        self
+    }
+
+    pub fn loop_guard(
+        mut self,
+        guard: Arc<dyn nanocode_agent_core::loop_guard::LoopGuard>,
+    ) -> Self {
+        self.settings.loop_guard = Some(guard);
         self
     }
 

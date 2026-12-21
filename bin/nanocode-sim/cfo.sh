@@ -845,6 +845,9 @@ default_table='
 1 canary_scope_chain_in_store_order canary:16 --scenario scope --mutation chain_in_store_order
 1 canary_scope_release_stops_at_drain canary:16 --scenario scope --mutation release_stops_at_drain
 4 wire_parity pass --scenario wire_parity
+1 canary_loop_guard_fails_open canary --scenario wire_parity --mutation loop_guard_fails_open
+1 canary_loop_guard_drops_context canary --scenario wire_parity --mutation loop_guard_drops_context
+1 canary_loop_guard_skips_resume canary --scenario wire_parity --mutation loop_guard_skips_resume
 1 canary_lifecycle_fails_open canary --scenario wire_parity --mutation lifecycle_fails_open
 1 canary_lifecycle_repeats_interrupted canary --scenario wire_parity --mutation lifecycle_repeats_interrupted
 4 cross_provider_parity pass --scenario cross_provider_parity

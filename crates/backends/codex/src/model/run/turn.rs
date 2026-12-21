@@ -1,6 +1,7 @@
 use super::*;
 use crate::agent::execution::ExecutionFuture;
 use crate::client::transport::layer::origin;
+use nanocode_agent_core::loop_guard::{GuardDecision, GuardEvent};
 
 impl ModelRun {
     fn start_timing(&mut self) {
@@ -581,6 +582,14 @@ impl ModelRun {
             .restore_execution(requested_workspace.as_deref(), logical_turn)
             .await?;
         let resumed = restored.is_some();
+        let guard_event = if restored
+            .as_ref()
+            .is_some_and(|(_, phase)| *phase == ExecutionPhase::Generate)
+        {
+            GuardEvent::Resume
+        } else {
+            GuardEvent::TurnStart
+        };
         let phase;
         let mut session = if let Some((session, saved_phase)) = restored {
             phase = saved_phase;
@@ -665,6 +674,22 @@ impl ModelRun {
             );
             phase = ExecutionPhase::Warmup;
             session
+        };
+
+        let guard = nanocode_sync::select! {
+            _ = &mut *cancel => None,
+            decision = self.guard(guard_event) => Some(decision.and_then(GuardDecision::admitted)),
+        };
+        let guard_context = match guard {
+            Some(Ok(context)) => context,
+            Some(Err(error)) => {
+                self.session = Some(session);
+                return Err(error);
+            }
+            None => {
+                self.session = Some(session);
+                return Ok(ModelTaskOutcome::Cancelled);
+            }
         };
 
         if !resumed {
@@ -754,6 +779,9 @@ impl ModelRun {
             }
         }
 
+        for text in guard_context {
+            session.conversation.append([host_context(text)]);
+        }
         let outcome = {
             let task = self.drive_session(
                 &mut session,
@@ -1011,6 +1039,7 @@ impl ModelRun {
         let mut acted = resumed;
         let mut mid_turn_overflow_recoveries = 0_u8;
         loop {
+            self.guard(GuardEvent::Resume).await?.admitted()?;
             let call_index = self.stats.model_calls + 1;
             if !first_batch || !resumed {
                 let delivered = self.stats.steers;
@@ -1220,6 +1249,22 @@ impl ModelRun {
                         },
                     )
                     .await?;
+                    continue;
+                }
+                let guard_message = final_message
+                    .as_ref()
+                    .or(checked_final.as_ref())
+                    .or(nudged_final.as_ref())
+                    .cloned()
+                    .unwrap_or_default();
+                if let GuardDecision::Block { reason } = self
+                    .guard(GuardEvent::TurnStop {
+                        message: guard_message,
+                    })
+                    .await?
+                {
+                    session.conversation.clear_delta();
+                    self.append_notice(&mut session.conversation, call_index, &reason)?;
                     continue;
                 }
                 let message = final_message.filter(|message| !message.trim().is_empty());

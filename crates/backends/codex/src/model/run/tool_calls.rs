@@ -776,6 +776,8 @@ impl ModelRun {
             .set_tool_output_token_limit(history_tokens);
         let host_context = self.host_context.clone();
         let before_tool_call = self.before_tool_call.clone();
+        let loop_guard = self.loop_guard.clone();
+        let guard_root = self.guard_root.clone();
 
         let deadline = self
             .deadline
@@ -795,6 +797,8 @@ impl ModelRun {
                 let turn_id = turn_id.clone();
                 let host_context = host_context.clone();
                 let before_tool_call = before_tool_call.clone();
+                let loop_guard = loop_guard.clone();
+                let guard_root = guard_root.clone();
                 let execution_steps = execution_steps.clone();
                 let images = images.clone();
                 async move {
@@ -889,6 +893,8 @@ impl ModelRun {
                                             model,
                                             host_context.as_deref(),
                                             before_tool_call.as_deref(),
+                                            loop_guard.as_deref(),
+                                            &guard_root,
                                             instruction_revision,
                                             started_at,
                                             &active.progress,
@@ -1256,6 +1262,8 @@ impl ModelRun {
         model: Model,
         host_context: Option<&str>,
         before_tool_call: Option<&dyn crate::execution::BeforeToolCall>,
+        loop_guard: Option<&dyn nanocode_agent_core::loop_guard::LoopGuard>,
+        guard_root: &str,
         instruction_revision: Option<u64>,
         started_at: Instant,
         progress: &Swap<ActiveToolProgress>,
@@ -1284,6 +1292,27 @@ impl ModelRun {
                 }
             }
             (refused, _) => refused,
+        };
+        let refused = if refused.is_none() {
+            nanocode_agent_core::loop_guard::check(
+                loop_guard,
+                &nanocode_agent_core::loop_guard::GuardInvocation {
+                    session_id: session_id.to_owned(),
+                    root_session_id: guard_root.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    event: nanocode_agent_core::loop_guard::GuardEvent::BeforeTool {
+                        call_id: call.call_id.clone(),
+                        name: qualified_name.clone(),
+                        input: call.input.clone(),
+                    },
+                },
+            )
+            .await
+            .and_then(nanocode_agent_core::loop_guard::GuardDecision::admitted)
+            .err()
+            .map(|error| error.to_string())
+        } else {
+            refused
         };
         if let Some(message) = refused {
             let output = ToolOutputBody::Text(message);

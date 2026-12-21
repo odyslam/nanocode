@@ -40,6 +40,7 @@ impl AgentTools {
 
 #[derive(Clone, Default)]
 pub struct Settings {
+    pub loop_guard: Option<Arc<dyn nanocode_agent_core::loop_guard::LoopGuard>>,
     pub instructions: Option<Arc<str>>,
     pub model_instructions: Vec<(ModelSelection, Arc<str>)>,
     pub images: Option<ImageHistory>,
@@ -51,6 +52,7 @@ pub struct Settings {
 impl Settings {
     pub fn or(self, fallback: &Self) -> Self {
         Self {
+            loop_guard: self.loop_guard.or_else(|| fallback.loop_guard.clone()),
             instructions: self.instructions.or_else(|| fallback.instructions.clone()),
             model_instructions: match self.model_instructions.is_empty() {
                 true => fallback.model_instructions.clone(),
@@ -98,6 +100,9 @@ pub trait DelegationTools: Send + Sync {
 }
 
 pub trait RuntimeBackend: Send + Sync + 'static {
+    fn supports_loop_guard(&self) -> bool {
+        false
+    }
     fn id(&self) -> BackendId;
     fn is_harness(&self) -> bool {
         false

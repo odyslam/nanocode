@@ -314,6 +314,10 @@ impl BuiltinFormats for PiHarness {
 }
 
 impl RuntimeBackend for PiHarness {
+    fn supports_loop_guard(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> BackendId {
         BackendId::new(FAMILY)
     }
@@ -489,6 +493,7 @@ impl RuntimeBackend for PiHarness {
             )
             .with_root_session_id(lineage.root_session_id.clone())
             .with_origin(lineage.origin)
+            .with_loop_guard(settings.loop_guard.clone())
             .with_spawn_factory(spec.spawn_factory.clone())
             .with_child_journal(durable_journal);
 

@@ -1107,6 +1107,7 @@ pub struct ClaudeBuilder {
     dynamic_tools: Vec<DynamicToolsFactory>,
     tools_ready: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     tool_hooks: Vec<Arc<dyn crate::ClaudeToolHooks>>,
+    loop_guard: Option<Arc<dyn nanocode_agent_core::loop_guard::LoopGuard>>,
     deadline: Option<crate::Deadline>,
     yield_floor: Option<std::time::Duration>,
     yield_share: Option<std::num::NonZeroU8>,
@@ -1228,6 +1229,7 @@ impl ClaudeBuilder {
             dynamic_tools: Vec::new(),
             tools_ready: Vec::new(),
             tool_hooks: Vec::new(),
+            loop_guard: None,
             deadline: None,
             yield_floor: None,
             yield_share: None,
@@ -1746,6 +1748,14 @@ impl ClaudeBuilder {
     {
         self.parallel_safe_tools
             .extend(names.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn loop_guard(
+        mut self,
+        guard: Arc<dyn nanocode_agent_core::loop_guard::LoopGuard>,
+    ) -> Self {
+        self.loop_guard = Some(guard);
         self
     }
 
@@ -4206,6 +4216,7 @@ impl SentPrefix {
 }
 
 struct State {
+    loop_guard: Option<Arc<dyn nanocode_agent_core::loop_guard::LoopGuard>>,
     adapter_cleanup: Vec<ToolCleanup>,
     adapter_shutdown: Vec<ToolCleanup>,
     code_turn_cleanup: Vec<CodeTurnCleanup>,

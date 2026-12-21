@@ -81,6 +81,7 @@ pub(super) struct CodexCompatibility {
     pub(super) execution: ExecutionConfig,
     pub(super) before_compaction: Option<Arc<dyn execution::BeforeCompaction>>,
     pub(super) before_tool_call: Option<Arc<dyn execution::BeforeToolCall>>,
+    pub(super) loop_guard: Option<Arc<dyn nanocode_agent_core::loop_guard::LoopGuard>>,
     pub(super) deadline: Option<crate::Deadline>,
     pub(super) images: ImageHistory,
     pub(super) spawn_factory: Option<Arc<dyn backend::AgentFactory>>,
@@ -97,6 +98,7 @@ impl Default for CodexCompatibility {
             execution: ExecutionConfig::default(),
             before_compaction: None,
             before_tool_call: None,
+            loop_guard: None,
             deadline: None,
             images: ImageHistory::default(),
             spawn_factory: None,
@@ -130,6 +132,14 @@ impl<F> CodexBuilder<F> {
     }
 
     #[must_use]
+    pub fn loop_guard(
+        mut self,
+        guard: Arc<dyn nanocode_agent_core::loop_guard::LoopGuard>,
+    ) -> Self {
+        self.codex.loop_guard = Some(guard);
+        self
+    }
+
     pub fn before_tool_call(mut self, hook: Arc<dyn execution::BeforeToolCall>) -> Self {
         self.codex.before_tool_call = Some(hook);
         self

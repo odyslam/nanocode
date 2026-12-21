@@ -57,6 +57,7 @@ mod log_query;
 mod loggates;
 mod logwindows;
 mod longthread;
+mod loop_guard;
 mod machines;
 mod maxtokens;
 mod mcp_events;

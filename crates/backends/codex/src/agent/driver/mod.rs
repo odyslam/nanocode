@@ -84,6 +84,10 @@ impl AgentDriver {
         });
         model.set_before_compaction(self.spawner.before_compaction.clone());
         model.set_before_tool_call(self.spawner.before_tool_call.clone());
+        model.set_loop_guard(
+            self.spawner.loop_guard.clone(),
+            self.spawner.lineage.root_session_id.clone(),
+        );
         model.set_deadline(
             self.spawner.deadline,
             self.spawner.lineage.parent_session_id.is_none(),
@@ -2398,6 +2402,10 @@ fn model_from_checkpoint(
     };
     model.set_before_compaction(spawner.before_compaction.clone());
     model.set_before_tool_call(spawner.before_tool_call.clone());
+    model.set_loop_guard(
+        spawner.loop_guard.clone(),
+        spawner.lineage.root_session_id.clone(),
+    );
     model.set_deadline(
         spawner.deadline,
         spawner.lineage.parent_session_id.is_none(),

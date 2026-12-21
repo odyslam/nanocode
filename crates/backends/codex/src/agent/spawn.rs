@@ -147,6 +147,7 @@ pub(super) fn build_agent(
             shared_prompt_cache: shared,
             before_compaction: codex.before_compaction,
             before_tool_call: codex.before_tool_call,
+            loop_guard: codex.loop_guard,
             deadline: codex.deadline,
             images: codex.images,
             instant_tool_steering: codex.instant_tool_steering,
@@ -206,7 +207,8 @@ pub(super) fn spawn_agent_driver(
         }),
     )
     .with_root_session_id(origin.lineage.root_session_id.as_str())
-    .with_origin(origin.lineage.origin);
+    .with_origin(origin.lineage.origin)
+    .with_loop_guard(spawner.loop_guard.clone());
     if let Some(factory) = &spawner.spawn_factory {
         child_handle = child_handle.with_spawn_factory(factory.clone());
     }

@@ -23,6 +23,11 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         .or_else(|| builder.session_id.clone())
         .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
     let mut recipe = builder.clone();
+    if let Some(guard) = &builder.loop_guard {
+        builder
+            .tool_hooks
+            .push(Arc::new(crate::loop_guard::GuardHooks(guard.clone())));
+    }
     recipe.session_id = None;
     recipe.restored = None;
     recipe.initial_developer_notices = Vec::new();
@@ -96,7 +101,8 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             .map_or(Origin::Root, |lineage| lineage.origin),
     )
     .with_native_model_id(builder.claude.model.as_str())
-    .with_child_journal(builder.child_journal.clone());
+    .with_child_journal(builder.child_journal.clone())
+    .with_loop_guard(builder.loop_guard.clone());
     if let Some(factory) = &builder.spawn_factory {
         handle = handle.with_spawn_factory(factory.clone());
     }
@@ -585,6 +591,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         .filter(nanocode_sync::Budget::is_bounded);
     let uses_subscription = builder.claude.client.uses_subscription();
     let state = Arc::new(State {
+        loop_guard: builder.loop_guard,
         session_events,
         subagent_type: builder.subagent_type,
         subagent_type_resolver: builder.subagent_type_resolver,

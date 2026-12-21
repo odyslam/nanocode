@@ -20,6 +20,7 @@ pub(in crate::agent) struct BranchSpawner {
     pub(in crate::agent) shared_prompt_cache: Option<SharedPromptCache>,
     pub(in crate::agent) before_compaction: Option<Arc<dyn execution::BeforeCompaction>>,
     pub(in crate::agent) before_tool_call: Option<Arc<dyn execution::BeforeToolCall>>,
+    pub(in crate::agent) loop_guard: Option<Arc<dyn nanocode_agent_core::loop_guard::LoopGuard>>,
     pub(in crate::agent) deadline: Option<crate::Deadline>,
     pub(in crate::agent) images: ImageHistory,
     pub(in crate::agent) context_config: ContextSourceConfig,
@@ -89,6 +90,7 @@ impl BranchSpawner {
 
             before_compaction: None,
             before_tool_call: None,
+            loop_guard: self.loop_guard.clone(),
             deadline: self.deadline,
             images: self.images.clone(),
             context_config: self.context_config.clone(),
@@ -493,6 +495,7 @@ impl BranchSpawner {
 
             before_compaction: None,
             before_tool_call: None,
+            loop_guard: self.loop_guard.clone(),
             deadline: self.deadline,
             images: self.images.clone(),
             context_config: self.context_config.clone(),

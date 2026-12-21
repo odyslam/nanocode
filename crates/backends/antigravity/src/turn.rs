@@ -3,6 +3,7 @@ use crate::fold::Wrap;
 use crate::profile::{Profile, SKIP_SIGNATURE, Thinking as ProfileThinking};
 use crate::prompts;
 use crate::request::Request;
+use nanocode_agent_core::loop_guard::{GuardDecision, GuardEvent};
 use nanocode_agent_core::{
     BackendError, BackendFailure, CostStatus, GeminiTokens, NanocodeError, ReportedTurnUsage,
     Result, SideAnswer, TurnResult, TurnUsage,
@@ -954,6 +955,28 @@ impl Inner {
         events: &AgentEventPublisher,
         model_call_index: u64,
     ) -> Ran {
+        let admission = self
+            .config
+            .handle
+            .check_guard(
+                context.turn_id().unwrap_or_default(),
+                GuardEvent::BeforeTool {
+                    call_id: context.call_id().to_owned(),
+                    name: name.to_owned(),
+                    input: args.to_string(),
+                },
+            )
+            .await
+            .and_then(GuardDecision::admitted);
+        if let Err(error) = admission {
+            return Ran {
+                key: "error",
+                body: error.to_string(),
+                parts: Vec::new(),
+                wrapped: None,
+                truncated: false,
+            };
+        }
         let created = Self::now();
         let nano = &self.config.nano;
         if !nano.handles(name) {
@@ -1148,8 +1171,24 @@ impl Inner {
         let events = &turn.events;
         self.notice(events);
         let mut recovering = state.operation.as_deref() == Some(id);
+        let context = self
+            .config
+            .handle
+            .check_guard(
+                id,
+                if recovering {
+                    GuardEvent::Resume
+                } else {
+                    GuardEvent::TurnStart
+                },
+            )
+            .await?
+            .admitted()?;
         if !recovering {
             self.open(&mut state, prompt, id).await?;
+            for text in context {
+                state.push(Content::user(vec![Part::text(system_message(&text))]));
+            }
             self.persist(&state).await?;
         } else if crate::sim::mutated(crate::sim::Mutation::RevisionForgotten) {
             state.progress.instruction_revision = None;
@@ -1161,6 +1200,22 @@ impl Inner {
         loop {
             self.rounds(&mut state, turn, recovering).await?;
             recovering = false;
+            if let GuardDecision::Block { reason } = self
+                .config
+                .handle
+                .check_guard(
+                    id,
+                    GuardEvent::TurnStop {
+                        message: state.progress.message.clone(),
+                    },
+                )
+                .await?
+            {
+                state.step += 1;
+                state.push(Content::user(vec![Part::text(system_message(&reason))]));
+                self.persist(&state).await?;
+                continue;
+            }
             turn.accepting.store(false, Ordering::SeqCst);
             std::sync::atomic::fence(Ordering::SeqCst);
             if turn.steers.get().is_empty() {
@@ -1200,6 +1255,11 @@ impl Inner {
         let releases = self.config.host_reinvokes_root && !subagent;
         let holds = self.config.host_reinvokes_root && subagent;
         loop {
+            self.config
+                .handle
+                .check_guard(&turn.id, GuardEvent::Resume)
+                .await?
+                .admitted()?;
             let answered = recovering
                 && matches!(state.phase(), Phase::Answered)
                 && turn.steers.get().is_empty();
@@ -1212,6 +1272,11 @@ impl Inner {
             let advance = !resumed;
             resumed = false;
             if !answered {
+                self.config
+                    .handle
+                    .check_guard(&turn.id, GuardEvent::Resume)
+                    .await?
+                    .admitted()?;
                 if state.prompt_tokens >= self.compaction_limit() {
                     self.run_compaction(state, turn, advance).await?;
                 }
