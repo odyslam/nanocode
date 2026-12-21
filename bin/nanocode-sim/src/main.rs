@@ -50,6 +50,7 @@ mod httpserver;
 mod inboxstress;
 mod interpdrop;
 mod lease;
+mod lifecycle;
 mod live;
 mod log;
 mod log_query;

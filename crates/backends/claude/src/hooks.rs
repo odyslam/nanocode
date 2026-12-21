@@ -214,7 +214,9 @@ pub async fn run_lifecycle_hooks(
                 } else {
                     false
                 };
-                let result = if uncertain {
+                let result = if uncertain
+                    && !crate::sim::mutated(crate::sim::Mutation::LifecycleRepeatsInterrupted)
+                {
                     Err(format!(
                         "{} hook outcome unknown after interruption; external effects may have occurred. Reconcile event {} before retrying; hook was not repeated.",
                         invocation.event.name(),
@@ -227,11 +229,9 @@ pub async fn run_lifecycle_hooks(
                     Ok(outcome) => outcome,
                     Err(error) => {
                         let mut outcome = ClaudeLifecycleOutcome::default();
-                        if matches!(
-                            invocation.event,
-                            ClaudeLifecycleEvent::UserPromptSubmit { .. }
-                                | ClaudeLifecycleEvent::PreCompact { .. }
-                        ) {
+                        if invocation.event.can_block()
+                            && !crate::sim::mutated(crate::sim::Mutation::LifecycleFailsOpen)
+                        {
                             outcome.decision = ClaudeLifecycleDecision::Block(error);
                         } else {
                             outcome.diagnostics.push(error);
