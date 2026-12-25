@@ -461,6 +461,7 @@ pub mod sim {
         FinishedRerun,
         ResumedOrderLost,
         CancelMarkUnread,
+        ResumedBeforeClose,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -498,6 +499,10 @@ pub trait LifecycleBackend: Send + Sync + 'static {
     fn encode_durable_prompt(&self, prompt: &Prompt) -> Result<serde_json::Value> {
         serde_json::to_value(prompt)
             .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
+    }
+
+    fn recordable_prompt(&self, prompt: Prompt) -> BackendFuture<Prompt> {
+        Box::pin(async move { prompt })
     }
 
     fn harness_family(&self) -> crate::HarnessFamily;
@@ -597,6 +602,10 @@ pub trait LifecycleBackend: Send + Sync + 'static {
 
     fn compact(&self) -> BackendFuture<Result<()>>;
 
+    fn compact_with(&self, _instructions: String) -> BackendFuture<Result<()>> {
+        unsupported("compaction_instructions")
+    }
+
     fn preconnect(&self) -> BackendFuture<Result<()>> {
         Box::pin(async { Ok(()) })
     }
@@ -606,6 +615,14 @@ pub trait LifecycleBackend: Send + Sync + 'static {
     }
 
     fn generate_title(&self, _prompt: String) -> BackendFuture<Result<Option<String>>> {
+        unsupported("title_generation")
+    }
+
+    fn generate_title_with_model(
+        &self,
+        _content: String,
+        _model: crate::ModelSelection,
+    ) -> BackendFuture<Result<Option<String>>> {
         unsupported("title_generation")
     }
 

@@ -512,7 +512,9 @@ pub(crate) enum AdmittedExecution {
 }
 
 #[derive(Serialize)]
-struct StandaloneCompactionInput {
+struct StandaloneCompactionInput<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<&'a str>,
     kind: &'static str,
     base_checkpoint: Option<StandaloneCompactionBase>,
     model: &'static str,
@@ -718,10 +720,21 @@ impl Execution {
         effort: crate::client::Thinking,
         service_tier: ServiceTier,
         workspace: Option<&str>,
+        instructions: Option<&str>,
     ) -> Result<(Option<String>, Option<String>, AdmittedExecution)> {
         let Some(policy) = &self.policy else {
             return Ok((None, None, AdmittedExecution::Execute));
         };
+        if let Some(facts) = policy.facts().filter(|facts| facts.keeps_only_facts())
+            && !crate::sim::mutated(crate::sim::Mutation::CompactionWithoutTemplate)
+            && facts
+                .read(|fold| fold.rendered_template().is_none())
+                .await?
+        {
+            return Err(NanocodeError::InvalidRequest(
+                "run a turn before compacting a session without a rendering template".to_owned(),
+            ));
+        }
         let base_checkpoint = base_checkpoint.map(|checkpoint| {
             let mut history = checkpoint.model().snapshot_history();
             for item in &mut history {
@@ -735,6 +748,7 @@ impl Execution {
             }
         });
         let input = StandaloneCompactionInput {
+            instructions,
             kind: "standalone_compaction",
             base_checkpoint,
             model: model.as_str(),

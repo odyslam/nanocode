@@ -607,7 +607,10 @@ impl Jobs {
             }
         }
     }
-    pub(super) fn hold(self: &Arc<Self>) -> impl Future<Output = ()> + Send + use<> {
+    pub(super) fn hold(
+        self: &Arc<Self>,
+        mut steered: watch::Receiver<u64>,
+    ) -> impl Future<Output = ()> + Send + use<> {
         let mut ended = self.ended.subscribe();
         let delivered = self.delivered.load(Ordering::SeqCst);
         let jobs = Arc::clone(self);
@@ -630,8 +633,13 @@ impl Jobs {
                 if changed || !(jobs.busy() || jobs.round.read(|notices| !notices.is_empty())) {
                     return;
                 }
-                if ended.changed().await.is_err() {
-                    return;
+                nanocode_sync::select! {
+                    result = ended.changed() => {
+                        if result.is_err() {
+                            return;
+                        }
+                    },
+                    _ = steered.changed() => return,
                 }
             }
         }

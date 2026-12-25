@@ -2678,6 +2678,65 @@ fn summarized(summary: &str, messages: Vec<Message>) -> Vec<Message> {
     packed
 }
 
+fn closed_seed(decision: &ClaudeDecision) -> bool {
+    if crate::sim::mutated(crate::sim::Mutation::SeededHistoryRefused) {
+        return false;
+    }
+    let ClaudeDecision::Splice {
+        from: 0,
+        to: 0,
+        messages,
+    } = decision
+    else {
+        return false;
+    };
+    let Some((initial, rest)) = messages.split_first() else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest.len() % 2 != 1
+        || !crate::prompt::independent_context(std::slice::from_ref(initial))
+    {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut open = std::collections::BTreeSet::new();
+    for (i, m) in rest.iter().enumerate() {
+        if m.content.is_empty() {
+            return false;
+        }
+        if i % 2 == 0 {
+            if m.role != Role::Assistant || !open.is_empty() {
+                return false;
+            }
+            for block in &m.content {
+                match block {
+                    ContentBlock::Text { .. }
+                    | ContentBlock::Thinking { .. }
+                    | ContentBlock::RedactedThinking { .. } => {}
+                    ContentBlock::ToolUse { id, .. } if !id.is_empty() && seen.insert(id) => {
+                        open.insert(id);
+                    }
+                    _ => return false,
+                }
+            }
+        } else {
+            if m.role != Role::User {
+                return false;
+            }
+            for block in &m.content {
+                let ContentBlock::ToolResult { tool_use_id, .. } = block else {
+                    return false;
+                };
+                if !open.remove(tool_use_id) {
+                    return false;
+                }
+            }
+        }
+    }
+    open.is_empty()
+}
+
 impl DurableFold for ClaudeFold {
     const FAMILY: &'static str = "claude";
     const FORMAT: u32 = 3;
@@ -2709,6 +2768,73 @@ impl DurableFold for ClaudeFold {
                 Ok(())
             }
             Fact::Marker(_) => Ok(()),
+        }
+    }
+
+    fn replay_step(
+        &mut self,
+        seq: u64,
+        fact: Seen<'_, ClaudeDecision>,
+        pending: &mut Option<(String, FoldError)>,
+    ) -> Result<(), FoldError> {
+        if let Some((turn, error)) = pending.take() {
+            match &fact {
+                Fact::Marker(Marker::Status {
+                    turn: finished,
+                    status:
+                        TurnStatus::Finished {
+                            outcome: nanocode_durability_core::Outcome::Completed,
+                            ..
+                        },
+                }) if *finished == turn => {}
+                Fact::Marker(Marker::Status {
+                    status: TurnStatus::Finished { .. },
+                    ..
+                }) => {
+                    return Err(error);
+                }
+                Fact::Marker(_)
+                | Fact::Decision(
+                    Decision::Time { .. } | Decision::Id { .. } | Decision::Host { .. },
+                )
+                | Fact::Decision(Decision::Backend(
+                    ClaudeDecision::Template { .. } | ClaudeDecision::Rendering { .. },
+                )) => *pending = Some((turn, error)),
+                Fact::Input(input)
+                    if input.turn == turn && matches!(input.kind, InputKind::Harness) && {
+                        let decision: ClaudeDecision = decode(seq, "harness context", input.value)?;
+                        (self.messages.is_empty()
+                            && self.inputs.is_empty()
+                            && self.idle()
+                            && closed_seed(&decision))
+                            || (matches!(decision, ClaudeDecision::Carried { .. })
+                                && self.open.as_ref().is_some_and(|open| open.turn == turn)
+                                && !self.messages.is_empty())
+                    } =>
+                {
+                    *pending = Some((turn, error));
+                }
+                _ => return Err(error),
+            }
+            return self.apply(seq, fact);
+        }
+        let Fact::Input(input) = &fact else {
+            return self.apply(seq, fact);
+        };
+        if !matches!(input.kind, InputKind::Prompt) || !self.inputs.is_empty() || !self.idle() {
+            return self.apply(seq, fact);
+        }
+        match self.input(seq, input) {
+            Err(error @ FoldError::Rejected { .. })
+                if matches!(&error, FoldError::Rejected { reason, .. }
+                    if reason == "invalid task request: Claude image exceeds 5 MiB")
+                    && !crate::sim::mutated(crate::sim::Mutation::ArchivalImageRefused)
+                    && crate::prompt::archival_image(&decode(seq, "prompt", input.value)?) =>
+            {
+                *pending = Some((input.turn.clone(), error));
+                Ok(())
+            }
+            result => result,
         }
     }
 
@@ -5269,6 +5395,7 @@ fn tool_output_block(block: &Value) -> ToolOutputContent {
                 Some("base64") => match (source["media_type"].as_str(), source["data"].as_str()) {
                     (Some(media_type), Some(data)) => ToolOutputContent::InputFile {
                         file_data: format!("data:{media_type};base64,{data}"),
+                        filename: None,
                     },
                     _ => ToolOutputContent::InputText {
                         text: Value::to_string(block),
@@ -5277,6 +5404,7 @@ fn tool_output_block(block: &Value) -> ToolOutputContent {
                 Some("url") => match source["url"].as_str() {
                     Some(url) => ToolOutputContent::InputFile {
                         file_data: url.to_owned(),
+                        filename: None,
                     },
                     None => ToolOutputContent::InputText {
                         text: Value::to_string(block),
@@ -5324,8 +5452,8 @@ pub fn check_multimodal_tool_output_for_sim() -> Result<(), String> {
         || !matches!(&items[0], ToolOutputContent::InputText { text } if text == "caption")
         || !matches!(&items[1], ToolOutputContent::InputImage { image_url, .. } if image_url == "data:image/png;base64,iVBORw0KGgo=")
         || !matches!(&items[2], ToolOutputContent::InputImage { image_url, .. } if image_url == "blob://sha256/abc123")
-        || !matches!(&items[3], ToolOutputContent::InputFile { file_data } if file_data == "data:application/pdf;base64,JVBERi0=")
-        || !matches!(&items[4], ToolOutputContent::InputFile { file_data } if file_data == "https://example.invalid/doc.pdf")
+        || !matches!(&items[3], ToolOutputContent::InputFile { file_data, .. } if file_data == "data:application/pdf;base64,JVBERi0=")
+        || !matches!(&items[4], ToolOutputContent::InputFile { file_data, .. } if file_data == "https://example.invalid/doc.pdf")
     {
         return Err(format!("multimodal tool_output corrupted items: {items:?}"));
     }

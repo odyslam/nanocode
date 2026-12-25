@@ -1,8 +1,8 @@
 use std::fmt;
 
 use nanocode_tempo::{
-    Address, Call, PrimitiveSignature, Signature, SignatureType, SignedKeyAuthorization,
-    TempoTransaction, U256,
+    AccountSignature, Address, Call, PrimitiveSignature, Signature, SignatureType,
+    SignedKeyAuthorization, TempoTransaction, U256,
     abi::{self, Token},
     hex,
 };
@@ -34,7 +34,8 @@ pub(crate) const BASE_FEE_PER_GAS: u128 = 20_000_000_000;
 pub(crate) const MAX_PRIORITY_FEE_PER_GAS: u128 = 1_000_000_000;
 pub(crate) const MAX_FEE_PER_GAS: u128 = BASE_FEE_PER_GAS * 2 + MAX_PRIORITY_FEE_PER_GAS;
 pub(crate) const FEE_PAYER_MIN_REMAINING_VALIDITY_SECS: u64 = 15;
-pub(crate) const GAS_ESTIMATION_CAP: u64 = 3_000_000;
+const GAS_ESTIMATION_CAP: u64 = 3_000_000;
+const KEY_AUTHORIZATION_GAS_ESTIMATION_CAP: u64 = 20_000_000;
 pub(crate) const GAS_ESTIMATE_BUFFER: u64 = 5_000;
 
 const LATEST: &str = "latest";
@@ -68,7 +69,7 @@ const fn nibble(digit: u8) -> u8 {
     }
 }
 
-const fn address(text: &str) -> Address {
+pub(crate) const fn address(text: &str) -> Address {
     let digits = text.as_bytes();
     let mut bytes = [0u8; nanocode_tempo::ADDRESS_BYTES];
     let mut index = 0;
@@ -275,7 +276,10 @@ pub(crate) fn key_authorization_json(signed: &SignedKeyAuthorization) -> Value {
     );
     map.insert(
         "signature".into(),
-        primitive_signature_json(&signed.signature),
+        match &signed.signature {
+            AccountSignature::Primitive(signature) => primitive_signature_json(signature),
+            AccountSignature::Configurable(signature) => bytes_json(signature.rlp()),
+        },
     );
     Value::Object(map)
 }
@@ -564,7 +568,11 @@ pub(crate) async fn estimate_gas(
     rpc: &Rpc,
     mut request: TempoTransactionRequest,
 ) -> Result<u64, Fault> {
-    request.gas = Some(GAS_ESTIMATION_CAP);
+    request.gas = Some(if request.key_authorization.is_some() {
+        KEY_AUTHORIZATION_GAS_ESTIMATION_CAP
+    } else {
+        GAS_ESTIMATION_CAP
+    });
     let estimated = match rpc
         .call("eth_estimateGas", json!([request.to_json(), PENDING]))
         .await

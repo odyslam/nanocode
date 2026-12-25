@@ -333,8 +333,8 @@ impl AgentDriver {
                     }
                 }
 
-                if let Some((parent, result)) = pending_compact.take() {
-                    break Command::Compact { parent, result };
+                if let Some(command) = pending_compact.take() {
+                    break command;
                 }
 
                 if developer_checkpoint_ready && !pending_developer_messages.is_empty() {
@@ -663,9 +663,13 @@ impl AgentDriver {
                     }
                     continue;
                 }
-                if let Command::Compact { parent, result } = command {
+                if let Command::Compact {
+                    parent,
+                    instructions,
+                    result,
+                } = command
+                {
                     let compaction: ExecutionFuture<'_, ()> = Box::pin(async {
-                        logical_turn_index = logical_turn_index.saturating_add(1);
                         let span = agent_compact_span(
                             parent.as_ref(),
                             session_id.as_str(),
@@ -683,6 +687,7 @@ impl AgentDriver {
                                 default_thinking,
                                 default_service_tier,
                                 self.workspace.as_deref(),
+                                instructions.as_deref(),
                             )
                             .await;
                         let (compaction_operation_id, compaction_input, admission) = match admitted
@@ -732,6 +737,7 @@ impl AgentDriver {
                             drop(result.send(Err(error)));
                             return;
                         }
+                        logical_turn_index = logical_turn_index.saturating_add(1);
                         let execution_turn = self.execution.start_compaction(
                             default_thinking,
                             compaction_operation_id.clone(),
@@ -792,6 +798,7 @@ impl AgentDriver {
                                         logical_turn_index,
                                         &mut cancel_compaction_rx,
                                         execution_steps,
+                                        instructions.as_deref(),
                                     )
                                     .instrument(span.clone()),
                             );
@@ -914,9 +921,9 @@ impl AgentDriver {
                                                 result,
                                             ));
                                         }
-                                        Some(Command::Compact { parent, result }) => {
+                                        Some(command @ Command::Compact { .. }) => {
                                             compact_replaced = true;
-                                            pending_compact = Some((parent, result));
+                                            pending_compact = Some(command);
                                             if let Some(cancel) = cancel_compaction.take() {
                                                 let _ = cancel.send(());
                                             }
@@ -990,7 +997,7 @@ impl AgentDriver {
                                         Some(Command::SteerWithId { result, .. } | Command::Steer { result, .. }) => {
                                             drop(result.send(Err(NanocodeError::TurnNotSteerable)));
                                         }
-                                        Some(command @ Command::SideQuestion { .. }) => {
+                                        Some(command @ (Command::SideQuestion { .. } | Command::GenerateTitle { .. })) => {
                                             handle_idle_command(
                                                 command,
                                                 latest_fork_checkpoint.as_ref(),
@@ -1426,7 +1433,7 @@ impl AgentDriver {
             let mut fork_snapshots_open = true;
             let mut cancel = Some(cancel);
             if cancel_on_admission && let Some(cancel) = cancel.take() {
-                let _ = cancel.send(());
+                let _ = cancel.send(CancelKind::User);
             }
             let mut cancel_result = None;
             let input_events = events.clone();
@@ -1505,7 +1512,7 @@ impl AgentDriver {
                         };
                         if reopen {
                             if let Some(cancel) = cancel.take() {
-                                let _ = cancel.send(());
+                                let _ = cancel.send(CancelKind::Stop);
                             }
                             begin_shutdown(
                                 &mut self.commands,
@@ -1565,7 +1572,7 @@ impl AgentDriver {
                                 drop(result.send(outcome));
                                 if reopen {
                                     if let Some(cancel) = cancel.take() {
-                                        let _ = cancel.send(());
+                                        let _ = cancel.send(CancelKind::Stop);
                                     }
                                     begin_shutdown(
                                         &mut self.commands,
@@ -1607,7 +1614,7 @@ impl AgentDriver {
                                 let reopen = outcome_requires_reopen(&outcome);
                                 drop(result.send(outcome));
                                 if reopen {
-                                    if let Some(cancel) = cancel.take() { let _ = cancel.send(()); }
+                                    if let Some(cancel) = cancel.take() { let _ = cancel.send(CancelKind::Stop); }
                                     begin_shutdown(&mut self.commands, &mut queued_turns, default_thinking, default_service_tier).await;
                                     intake.close();
                                     break execution.as_mut().await;
@@ -1629,7 +1636,7 @@ impl AgentDriver {
                                 let reopen = outcome_requires_reopen(&outcome);
                                 drop(result.send(outcome));
                                 if reopen {
-                                    if let Some(cancel) = cancel.take() { let _ = cancel.send(()); }
+                                    if let Some(cancel) = cancel.take() { let _ = cancel.send(CancelKind::Stop); }
                                     begin_shutdown(&mut self.commands, &mut queued_turns, default_thinking, default_service_tier).await;
                                     intake.close();
                                     break execution.as_mut().await;
@@ -1707,7 +1714,7 @@ impl AgentDriver {
                                     }
                                     if reopen {
                                         if let Some(cancel) = cancel.take() {
-                                            let _ = cancel.send(());
+                                            let _ = cancel.send(CancelKind::Stop);
                                         }
                                         begin_shutdown(
                                             &mut self.commands,
@@ -1725,7 +1732,7 @@ impl AgentDriver {
                                 drop(route_result.send(outcome));
                                 if reopen {
                                     if let Some(cancel) = cancel.take() {
-                                        let _ = cancel.send(());
+                                        let _ = cancel.send(CancelKind::Stop);
                                     }
                                     begin_shutdown(
                                         &mut self.commands,
@@ -1782,7 +1789,7 @@ impl AgentDriver {
                                     drop(cancellation.send(outcome));
                                     if reopen {
                                         if let Some(cancel) = cancel.take() {
-                                            let _ = cancel.send(());
+                                            let _ = cancel.send(CancelKind::Stop);
                                         }
                                         begin_shutdown(
                                             &mut self.commands,
@@ -1802,7 +1809,7 @@ impl AgentDriver {
                                     )));
                                     continue;
                                 };
-                                let _ = cancel.send(());
+                                let _ = cancel.send(CancelKind::User);
                                 cancel_result = Some(cancellation);
                                 break execution.as_mut().await;
                             }
@@ -1813,7 +1820,7 @@ impl AgentDriver {
                                     )));
                                     continue;
                                 };
-                                let _ = cancel.send(());
+                                let _ = cancel.send(CancelKind::User);
                                 cancel_result = Some(cancellation);
                                 break execution.as_mut().await;
                             }
@@ -1847,7 +1854,7 @@ impl AgentDriver {
                                     &self.execution,
                                 );
                             }
-                            Some(command @ (Command::ChildSnapshot { .. } | Command::Fork { .. } | Command::Spawn { .. } | Command::SpawnBatch { .. })) => {
+                            Some(command @ (Command::ChildSnapshot { .. } | Command::Fork { .. } | Command::Spawn { .. } | Command::SpawnBatch { .. } | Command::GenerateTitle { .. })) => {
                                 if let Some(snapshot) =
                                     fork_snapshot_rx.borrow_and_update().clone()
                                 {
@@ -1930,16 +1937,16 @@ impl AgentDriver {
                                     &self.spawner.context_source,
                                 )));
                             }
-                            Some(Command::Compact { parent, result }) => {
-                                pending_compact = Some((parent, result));
+                            Some(command @ Command::Compact { .. }) => {
+                                pending_compact = Some(command);
                                 if let Some(cancel) = cancel.take() {
-                                    let _ = cancel.send(());
+                                    let _ = cancel.send(CancelKind::User);
                                 }
                                 break execution.as_mut().await;
                             }
                             Some(Command::Shutdown) => {
                                 if let Some(cancel) = cancel.take() {
-                                    let _ = cancel.send(());
+                                    let _ = cancel.send(CancelKind::Stop);
                                 }
                                 begin_shutdown(
                                     &mut self.commands,
@@ -2065,10 +2072,7 @@ impl AgentDriver {
                             (Err(error), false, None)
                         }
                         disposition => {
-                            let retryable = error
-                                .responses_error()
-                                .is_some_and(|source| source.retry_advice().is_some())
-                                || matches!(error, NanocodeError::TurnStopped)
+                            let retryable = matches!(error, NanocodeError::TurnStopped)
                                 || matches!(
                                     disposition,
                                     Some(crate::ExecutionPolicyDisposition::Retry)

@@ -4,6 +4,8 @@ use nanocode_backend_antigravity_tools::READ_FILE_CLAUDE;
 use nanocode_tool_host::contract::{ToolOutputBody, ToolOutputContent};
 use nanocode_tool_host::embedded::{CodeModeObserver, CodeModeUpdate, OwnedToolContext};
 use nanocode_tool_host::runtime::ToolRuntime;
+#[cfg(not(target_family = "wasm"))]
+use nanocode_tool_host::runtime::{DynamicToolProvider, ToolExposure};
 use nanocode_tool_host::{CodeModeToolPolicy, ToolContext, ToolDefinition, ToolInput, Tools};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +18,8 @@ pub struct NanoTools {
     runtime: ToolRuntime,
     session: String,
     routes: BTreeMap<String, Route>,
+    #[cfg(not(target_family = "wasm"))]
+    direct_providers: Vec<Arc<dyn DynamicToolProvider>>,
     builtins: BTreeSet<String>,
     policies: Vec<Arc<dyn CodeModeToolPolicy>>,
     hold: Duration,
@@ -42,6 +46,12 @@ impl ToolCallOutput {
             truncated: false,
         }
     }
+}
+
+pub(crate) enum RecoveredCall {
+    Found(std::result::Result<ToolCallOutput, ToolCallOutput>),
+    Unsent,
+    Unknown,
 }
 
 #[derive(Clone)]
@@ -91,19 +101,28 @@ impl CodeModeObserver for Observer<'_> {
                 );
             }
             CodeModeUpdate::NestedCallCompleted(call) => {
+                let keep_base64 =
+                    crate::sim::mutated(crate::sim::Mutation::NestedToolResultBase64Kept);
                 let mut payload = json!({
                     "call_id": call.call_id,
                     "tool": call.name,
                     "status": if call.success { "completed" } else { "failed" },
                     "duration_ns": call.duration_ns,
                     "started_after_ns": call.started_after_ns,
-                    "result": call.output,
                 });
+                payload["result"] =
+                    crate::event_media::tool_output_body_value(&call.output, !keep_base64);
                 if !crate::sim::mutated(crate::sim::Mutation::NestedResultUnparented) {
                     payload["parent_call_id"] = json!(self.parent(&call.call_id));
                 }
                 if !call.structured_result.is_null() {
-                    payload["structured_result"] = call.structured_result.clone();
+                    payload["structured_result"] = match keep_base64 {
+                        true => call.structured_result.clone(),
+                        false => crate::event_media::redacted_value(
+                            &call.structured_result,
+                            &call.output,
+                        ),
+                    };
                 }
                 crate::driver::emit(self.events, AgentEventKind::ToolResult, payload);
             }
@@ -384,6 +403,12 @@ impl NanoTools {
             runtime,
             session: session.to_owned(),
             routes,
+            #[cfg(not(target_family = "wasm"))]
+            direct_providers: if tools.exposure() == ToolExposure::DirectOnly {
+                tools.providers().to_vec()
+            } else {
+                Vec::new()
+            },
             builtins,
             policies: tools.code_mode_policies(),
             hold: tools
@@ -395,7 +420,19 @@ impl NanoTools {
     }
 
     pub fn handles(&self, name: &str) -> bool {
-        self.routes.contains_key(name)
+        self.routes.contains_key(name) || self.provider_handles(name)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn provider_handles(&self, name: &str) -> bool {
+        self.direct_providers
+            .iter()
+            .any(|provider| provider.contains(name))
+    }
+
+    #[cfg(target_family = "wasm")]
+    const fn provider_handles(&self, _name: &str) -> bool {
+        false
     }
 
     pub(crate) fn is_cell(&self, name: &str) -> bool {
@@ -423,6 +460,10 @@ impl NanoTools {
             .routes
             .get(name)
             .cloned()
+            .or_else(|| {
+                self.provider_handles(name)
+                    .then(|| Route::Function(name.to_owned()))
+            })
             .ok_or_else(|| ToolCallOutput::error(format!("unknown tool {name:?}")))?;
         let mut observer = Observer {
             events,
@@ -592,25 +633,36 @@ impl NanoTools {
         self.runtime.abandon(call_id).await
     }
 
-    pub async fn recover(
-        &self,
-        name: &str,
-        context: ToolContext<'_>,
-    ) -> Option<std::result::Result<ToolCallOutput, ToolCallOutput>> {
-        match self.routes.get(name)? {
-            Route::Exec | Route::Wait => {
-                let execution = self.runtime.recover_code(context).await.ok()??;
-                Some(rendered(execution))
-            }
+    pub(crate) async fn recover(&self, name: &str, context: ToolContext<'_>) -> RecoveredCall {
+        let Some(route) = self.routes.get(name) else {
+            return RecoveredCall::Unknown;
+        };
+        match route {
+            Route::Exec | Route::Wait => match self.runtime.recover_code(context).await {
+                Ok(Some(execution)) => RecoveredCall::Found(rendered(execution)),
+                Err(error)
+                    if (error.is_unsent()
+                        || crate::sim::mutated(crate::sim::Mutation::UnsentCellAnyOutcome))
+                        && !crate::sim::mutated(crate::sim::Mutation::UnsentCellMoved) =>
+                {
+                    RecoveredCall::Unsent
+                }
+                Ok(None) if crate::sim::mutated(crate::sim::Mutation::UnsentCellAnyOutcome) => {
+                    RecoveredCall::Unsent
+                }
+                Ok(None) | Err(_) => RecoveredCall::Unknown,
+            },
             Route::Function(target) | Route::Freeform(target) => {
-                let output = self.runtime.recover_tool(target, context).await?;
+                let Some(output) = self.runtime.recover_tool(target, context).await else {
+                    return RecoveredCall::Unknown;
+                };
                 let (text, parts) = body_parts(&output.output);
                 let result = ToolCallOutput {
                     text,
                     parts,
                     truncated: false,
                 };
-                Some(match output.success {
+                RecoveredCall::Found(match output.success {
                     true => Ok(result),
                     false => Err(result),
                 })
@@ -638,6 +690,17 @@ fn flatten(definitions: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
                     }
                     flat.push(tool);
                 }
+            }
+            ToolDefinition::ToolSearch {
+                description,
+                parameters,
+                ..
+            } => {
+                flat.push(ToolDefinition::function(
+                    "tool_search",
+                    description,
+                    parameters,
+                ));
             }
             definition => flat.push(definition),
         }
@@ -691,7 +754,7 @@ pub(crate) fn body_parts(body: &ToolOutputBody) -> (String, Vec<Part>) {
                             );
                         }
                     }
-                    ToolOutputContent::InputFile { file_data } => {
+                    ToolOutputContent::InputFile { file_data, .. } => {
                         if let Some(blob) = nanocode_durability::BlobUrl::parse(file_data) {
                             parts.push(Part::inline_data(blob.media_type(), file_data.clone()));
                         } else if let Some(inline) = InlineData::from_data_url(file_data) {

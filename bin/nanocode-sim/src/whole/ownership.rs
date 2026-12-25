@@ -12,15 +12,15 @@ use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
 #[derive(Clone, Default)]
-struct Trace {
+pub(super) struct Trace {
     acquired: bool,
     reject: bool,
-    writes: Vec<Settle>,
+    pub(super) writes: Vec<Settle>,
 }
 
-struct Observed {
-    store: MemoryStore,
-    trace: Arc<Atom<Trace>>,
+pub(super) struct Observed {
+    pub(super) store: MemoryStore,
+    pub(super) trace: Arc<Atom<Trace>>,
 }
 
 impl StateStore for Observed {

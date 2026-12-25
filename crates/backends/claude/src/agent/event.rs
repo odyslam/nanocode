@@ -438,23 +438,25 @@ pub(super) struct NestedToolResult<'a> {
 
 impl<'a> NestedToolResult<'a> {
     pub(super) fn new(call_id: &'a str, tool: &'a str, call: &'a Value, parent: &'a Value) -> Self {
-        let output = call.get("output");
         let structured = call.get("structured_result");
+        let referenced = call.get("output_from_structured") == Some(&Value::Bool(true));
+        let output = call.get("output");
         let metadata = call.get("metadata");
         let host_truncated = call.get("event_truncated").and_then(Value::as_bool) == Some(true);
-        let duplicate = structured.is_some_and(|value| {
-            output.and_then(Value::as_str).is_some_and(|text| {
-                text.len() == encoded_len(Some(value))
-                    && serde_json::from_str::<Value>(text).ok().as_ref() == Some(value)
-            })
-        });
+        let duplicate = referenced
+            || structured.is_some_and(|value| {
+                output.and_then(Value::as_str).is_some_and(|text| {
+                    text.len() == encoded_len(Some(value))
+                        && serde_json::from_str::<Value>(text).ok().as_ref() == Some(value)
+                })
+            });
         let sanitized_structured = structured.map(sanitize_event_value);
-        let sanitized_output =
-            if duplicate && let Some(Cow::Owned(sanitized)) = &sanitized_structured {
-                Some(Cow::Owned(Value::String(sanitized.to_string())))
-            } else {
-                output.map(sanitize_event_value)
-            };
+        let sanitized_output = match &sanitized_structured {
+            Some(value) if referenced || (duplicate && matches!(value, Cow::Owned(_))) => {
+                Some(Cow::Owned(Value::String(value.to_string())))
+            }
+            _ => output.map(sanitize_event_value),
+        };
         let sanitized_metadata = metadata.map(sanitize_event_value);
         let size = encoded_len(sanitized_output.as_deref())
             + if duplicate {

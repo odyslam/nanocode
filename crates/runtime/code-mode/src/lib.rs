@@ -55,14 +55,10 @@ pub mod code_mode {
     pub use crate::{CodeModeToolObservation, CodeModeToolset};
     pub use nanocode_cell_journal::JournalEntry;
     pub use replay::{
-        CELL_JOURNAL_VERSION, CellHold, CellJournal, CellJournalHeader, CellJournalSink,
-        CellJournalState, CellJournalUpdate, CellJournals, JournaledCall, JournaledCallState,
-        MovedCells, PendingRestore,
+        CELL_JOURNAL_DROPPED, CELL_JOURNAL_VERSION, CellHold, CellJournal, CellJournalHeader,
+        CellJournalSink, CellJournalState, CellJournalUpdate, CellJournals, JournaledCall,
+        JournaledCallState, MovedCells, PendingRestore,
     };
-
-    fn spawn(future: impl std::future::Future<Output = ()> + 'static) {
-        nanocode_platform::spawn_local(future);
-    }
 
     #[expect(
         clippy::unnecessary_wraps,

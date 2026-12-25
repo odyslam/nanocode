@@ -1,3 +1,4 @@
+mod dropped;
 mod ownership;
 
 use std::{
@@ -141,10 +142,15 @@ pub enum JournalMutation {
     None,
     SubagentJournalKeepsRevision,
     CellJournalKeepsHead,
+    DroppedMarkerOrdered,
 }
 
 impl JournalMutation {
-    const ALL: [Self; 2] = [Self::SubagentJournalKeepsRevision, Self::CellJournalKeepsHead];
+    const ALL: [Self; 3] = [
+        Self::SubagentJournalKeepsRevision,
+        Self::CellJournalKeepsHead,
+        Self::DroppedMarkerOrdered,
+    ];
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|mutation| mutation.name() == name)
@@ -155,6 +161,7 @@ impl JournalMutation {
             Self::None => "none",
             Self::SubagentJournalKeepsRevision => "subagent_journal_keeps_revision",
             Self::CellJournalKeepsHead => "cell_journal_keeps_head",
+            Self::DroppedMarkerOrdered => "dropped_marker_ordered",
         }
     }
 
@@ -168,7 +175,19 @@ impl JournalMutation {
             Self::SubagentJournalKeepsRevision => {
                 nanocode_durability::sim::Mutation::SubagentJournalKeepsRevision
             }
-            Self::CellJournalKeepsHead => nanocode_durability::sim::Mutation::CellJournalKeepsHead,
+            Self::CellJournalKeepsHead | Self::DroppedMarkerOrdered => {
+                nanocode_durability::sim::Mutation::None
+            }
+        }
+    }
+
+    const fn cell_journal(self) -> nanocode_agent_host::sim::Mutation {
+        match self {
+            Self::CellJournalKeepsHead => nanocode_agent_host::sim::Mutation::CellJournalKeepsHead,
+            Self::DroppedMarkerOrdered => nanocode_agent_host::sim::Mutation::DroppedMarkerOrdered,
+            Self::None | Self::SubagentJournalKeepsRevision => {
+                nanocode_agent_host::sim::Mutation::None
+            }
         }
     }
 }
@@ -1191,22 +1210,11 @@ async fn verify(
     Ok(())
 }
 
-async fn epoch(
+async fn root_model(
     durable: &Durable,
-    shape: &Shape,
-    epoch: u64,
     wire: &Wire,
     world: &Arc<World>,
-    client: &Client,
-    remote: Option<&Remote>,
-) -> Result<Option<Listing>, String> {
-    world.trace(&format!("epoch {epoch}"));
-    ownership::check()
-        .await
-        .map_err(|error| format!("ownership: {error}"))?;
-    nanocode::claude::durability::forget_templates();
-    let (store, parts) = durable.session_store().await?;
-    let children = remote.map(|remote| remote.children(epoch, world));
+) -> Result<(ClaudeClient, Arc<nanocode_sync::Atom<bool>>), String> {
     let pending = Arc::new(nanocode_sync::Atom::new(false));
     let model = claude(wire)?.with_root_region(
         session_of(0),
@@ -1230,6 +1238,27 @@ async fn epoch(
         pending.set(true);
         world.trace("prefetched the mapped root request");
     }
+    Ok((model, pending))
+}
+
+async fn epoch(
+    durable: &Durable,
+    shape: &Shape,
+    epoch: u64,
+    wire: &Wire,
+    world: &Arc<World>,
+    client: &Client,
+    remote: Option<&Remote>,
+) -> Result<Option<Listing>, String> {
+    world.trace(&format!("epoch {epoch}"));
+    ownership::check()
+        .await
+        .map_err(|error| format!("ownership: {error}"))?;
+    dropped::check().await?;
+    nanocode::claude::durability::forget_templates();
+    let (store, parts) = durable.session_store().await?;
+    let children = remote.map(|remote| remote.children(epoch, world));
+    let (model, pending) = root_model(durable, wire, world).await?;
     let runtime = runtime(
         store.clone(),
         parts.as_ref(),
@@ -1328,6 +1357,9 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
     if options.child_mutation == ChildMutation::LastOutputDropped {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsLastOutputDropped);
     }
+    if options.child_mutation == ChildMutation::UsageDropped {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsUsageDropped);
+    }
     if options.child_mutation == ChildMutation::DropUnlogged {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsDropUnlogged);
     }
@@ -1357,6 +1389,7 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
         world.target_cancel(format!("{}.t0.", label_of(0)));
     }
     nanocode_durability::sim::mutate(options.store_mutation.journal());
+    nanocode_agent_host::sim::mutate(options.store_mutation.cell_journal());
     crate::sqlstore::forget_journal_losses();
     let wire = match shape.wire {
         WireKind::Transport => Wire::Transport(Arc::new(Network::new(

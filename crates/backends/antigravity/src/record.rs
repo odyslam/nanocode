@@ -2,7 +2,7 @@ use crate::driver::Inner;
 use crate::facts::AntigravityFacts;
 use crate::fold::{AntigravityDecision, Compaction, Counters, Summary};
 use nanocode_agent_core::{NanocodeError, Result};
-use nanocode_backend_antigravity_client::{Content, Part};
+use nanocode_backend_antigravity_client::{Content, InlineData, Part};
 use nanocode_durability::facts::{
     Base, Decision, EffectResult, Fact, FoldError, Input, InputKind, Intent, IntentTarget,
     ModelOut, OwnedFact,
@@ -230,19 +230,7 @@ fn tool_output(key: &str, text: &str, parts: &[Part]) -> ToolOutput {
     }
     for part in parts {
         if let Some(inline) = &part.inline_data {
-            let url = if nanocode_durability::BlobUrl::is_blob_url(&inline.data) {
-                inline.data.clone()
-            } else {
-                format!("data:{};base64,{}", inline.mime_type, inline.data)
-            };
-            if inline.mime_type.starts_with("image/") {
-                items.push(ToolOutputContent::InputImage {
-                    image_url: url,
-                    detail: ImageDetail::Auto,
-                });
-            } else {
-                items.push(ToolOutputContent::InputFile { file_data: url });
-            }
+            items.push(media(&inline.mime_type, media_url(inline)));
         }
     }
     let mut output = match key {
@@ -251,6 +239,69 @@ fn tool_output(key: &str, text: &str, parts: &[Part]) -> ToolOutput {
     };
     output.output = ToolOutputBody::Content(items);
     output
+}
+
+fn media_url(inline: &InlineData) -> String {
+    if nanocode_durability::BlobUrl::is_blob_url(&inline.data) {
+        inline.data.clone()
+    } else {
+        format!("data:{};base64,{}", inline.mime_type, inline.data)
+    }
+}
+
+fn media(mime_type: &str, url: String) -> ToolOutputContent {
+    if mime_type.starts_with("image/") {
+        ToolOutputContent::InputImage {
+            image_url: url,
+            detail: ImageDetail::Auto,
+        }
+    } else {
+        ToolOutputContent::InputFile {
+            file_data: url,
+            filename: None,
+        }
+    }
+}
+
+pub(crate) fn event_result(text: &str, parts: &[Part]) -> Value {
+    if parts.is_empty() || crate::sim::mutated(crate::sim::Mutation::ToolResultPartsDropped) {
+        return Value::String(text.to_owned());
+    }
+    let mut items = Vec::with_capacity(parts.len() + 1);
+    if !text.is_empty() {
+        items.push(event_text(text));
+    }
+    for part in parts {
+        if let Some(text) = &part.text {
+            items.push(event_text(text));
+        }
+        if let Some(inline) = &part.inline_data {
+            items.push(event_media(inline));
+        }
+    }
+    Value::Array(items)
+}
+
+fn event_text(text: &str) -> Value {
+    json!(ToolOutputContent::InputText {
+        text: text.to_owned(),
+    })
+}
+
+fn event_media(inline: &InlineData) -> Value {
+    let bytes = inline.data.len();
+    let omitted = bytes > crate::event_media::EVENT_INLINE_BYTES
+        && !nanocode_durability::BlobUrl::is_blob_url(&inline.data)
+        && !crate::sim::mutated(crate::sim::Mutation::ToolResultBase64Kept);
+    let url = match omitted {
+        true => crate::event_media::redacted_data_url(&inline.mime_type, bytes),
+        false => media_url(inline),
+    };
+    let mut item = json!(media(&inline.mime_type, url));
+    if omitted && let Some(object) = item.as_object_mut() {
+        object.insert("encoded_bytes".to_owned(), Value::from(bytes));
+    }
+    item
 }
 
 impl Inner {
@@ -512,7 +563,13 @@ impl Inner {
             .await
     }
 
-    pub(crate) async fn fact_intent(&self, turn: &str, call_id: &str, tool: &str) -> Result<()> {
+    pub(crate) async fn fact_intent(
+        &self,
+        turn: &str,
+        call_id: &str,
+        tool: &str,
+        allow_intended: bool,
+    ) -> Result<()> {
         let cell = self.config.nano.is_cell(tool);
         let Some(facts) = &self.config.facts else {
             return Ok(());
@@ -523,7 +580,7 @@ impl Inner {
             .await?;
         let block = match open {
             Some((block, false)) => block,
-            Some((_, true)) if facts.proves_undispatched() => return Ok(()),
+            Some((_, true)) if allow_intended || facts.proves_undispatched() => return Ok(()),
             Some((_, true)) | None => {
                 return Err(policy(
                     "the antigravity fact log holds no open call for a tool about to run",

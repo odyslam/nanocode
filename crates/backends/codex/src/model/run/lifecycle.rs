@@ -87,7 +87,7 @@ struct RecordedCompactionResult {
 
 pub(super) enum ModelTaskOutcome {
     Completed(String),
-    Cancelled,
+    Cancelled(super::CancelKind),
 }
 
 #[derive(Clone, Copy)]
@@ -107,6 +107,13 @@ pub(super) struct CompactionContext<'a> {
     pub(super) snapshot: Option<&'a ContextSnapshot>,
     pub(super) phase: CompactionPhase,
     pub(super) has_subagents: bool,
+}
+
+pub(super) struct CompactionOutcome {
+    pub(super) item: ResponseItem,
+    pub(super) status: String,
+    pub(super) usage: Option<Usage>,
+    pub(super) server_reasoning_included: bool,
 }
 
 impl ModelRun {
@@ -163,7 +170,12 @@ impl ModelRun {
         if !self.force_compaction && active_context_tokens < auto_compact_token_limit {
             return Ok(false);
         }
-        let (item, _usage, server_reasoning_included) = self
+        let CompactionOutcome {
+            item,
+            status,
+            usage,
+            server_reasoning_included,
+        } = self
             .perform_compaction(
                 after_model_call_index,
                 conversation.managed.compaction_request(),
@@ -171,6 +183,7 @@ impl ModelRun {
                 auto_compact_token_limit,
                 factory,
                 self.compaction_effort(&conversation.reasoning),
+                None,
             )
             .await?;
         conversation.observe_server_reasoning(server_reasoning_included);
@@ -205,6 +218,11 @@ impl ModelRun {
                 &self.config,
             ),
             matches!(phase, CompactionPhase::PreTurn),
+            super::facts::CompactionFact {
+                model: self.model.as_str(),
+                status: &status,
+                usage: usage.as_ref(),
+            },
         )
         .await?;
         self.force_compaction = false;
@@ -418,6 +436,10 @@ impl ModelRun {
         Err(error)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Compaction carries history, limits, effort and instructions"
+    )]
     pub(super) async fn perform_compaction(
         &mut self,
         after_model_call_index: u32,
@@ -426,7 +448,8 @@ impl ModelRun {
         auto_compact_token_limit: u64,
         factory: &ResponsesAttemptFactory,
         effort: CompactionEffort,
-    ) -> Result<(ResponseItem, Option<Usage>, bool)> {
+        instructions: Option<&str>,
+    ) -> Result<CompactionOutcome> {
         let step_id = format!("compaction-{after_model_call_index}");
         let model = self.model;
         let service_tier = self.service_tier;
@@ -500,13 +523,21 @@ impl ModelRun {
                 previous_response_id: history.previous_response_id(),
             },
         )?;
-        let mut local = !compaction::remote_compaction(model.as_str());
+        let mut local = instructions.is_some() || !compaction::remote_compaction(model.as_str());
         let build = |history: &RequestHistory, use_local: bool| {
             factory.compaction(
                 after_model_call_index,
                 history,
                 if use_local {
-                    compaction::local_trigger()
+                    instructions.map_or_else(compaction::local_trigger, |text| {
+                        ResponseItem::message(
+                            MessageRole::User,
+                            [
+                                ContentItem::input_text(compaction::SUMMARIZATION_PROMPT),
+                                ContentItem::input_text(format!("## Compact Instructions\n{text}")),
+                            ],
+                        )
+                    })
                 } else {
                     compaction::trigger()
                 },
@@ -702,7 +733,12 @@ impl ModelRun {
                 lifecycle.stats.usage.add(usage, model, service_tier);
             }
             lifecycle.stats.last_response_id = Some(response_id);
-            Ok((item, usage, server_reasoning_included))
+            Ok(CompactionOutcome {
+                item,
+                status,
+                usage,
+                server_reasoning_included,
+            })
         }
         .await;
         if let Err(error) = &result {

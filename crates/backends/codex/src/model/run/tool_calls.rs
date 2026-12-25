@@ -195,6 +195,19 @@ fn restorable_output(output: &ToolOutputBody, primary: &FunctionOutputBody) -> b
                             FunctionOutputContent::InputAudio { audio_url: primary },
                         ) => audio_url == &**primary,
                         (
+                            ToolOutputContent::InputFile {
+                                file_data,
+                                filename,
+                            },
+                            FunctionOutputContent::InputFile {
+                                file_data: primary,
+                                filename: primary_name,
+                            },
+                        ) => {
+                            file_data == &**primary
+                                && filename.as_deref() == primary_name.as_deref()
+                        }
+                        (
                             ToolOutputContent::EncryptedContent { encrypted_content },
                             FunctionOutputContent::EncryptedContent {
                                 encrypted_content: primary,
@@ -221,6 +234,13 @@ fn restored_output(primary: &FunctionOutputBody) -> Option<ToolOutputBody> {
                         audio_url: audio_url.to_string(),
                     })
                 }
+                FunctionOutputContent::InputFile {
+                    file_data,
+                    filename,
+                } => Some(ToolOutputContent::InputFile {
+                    file_data: file_data.to_string(),
+                    filename: filename.as_deref().map(str::to_owned),
+                }),
                 FunctionOutputContent::EncryptedContent { encrypted_content } => {
                     Some(ToolOutputContent::EncryptedContent {
                         encrypted_content: encrypted_content.to_string(),
@@ -778,6 +798,7 @@ impl ModelRun {
         let before_tool_call = self.before_tool_call.clone();
         let loop_guard = self.loop_guard.clone();
         let guard_root = self.guard_root.clone();
+        let guard_turn = self.guard_turn_id();
 
         let deadline = self
             .deadline
@@ -799,6 +820,7 @@ impl ModelRun {
                 let before_tool_call = before_tool_call.clone();
                 let loop_guard = loop_guard.clone();
                 let guard_root = guard_root.clone();
+                let guard_turn = guard_turn.clone();
                 let execution_steps = execution_steps.clone();
                 let images = images.clone();
                 async move {
@@ -895,6 +917,7 @@ impl ModelRun {
                                             before_tool_call.as_deref(),
                                             loop_guard.as_deref(),
                                             &guard_root,
+                                            &guard_turn,
                                             instruction_revision,
                                             started_at,
                                             &active.progress,
@@ -1264,6 +1287,7 @@ impl ModelRun {
         before_tool_call: Option<&dyn crate::execution::BeforeToolCall>,
         loop_guard: Option<&dyn nanocode_agent_core::loop_guard::LoopGuard>,
         guard_root: &str,
+        guard_turn: &str,
         instruction_revision: Option<u64>,
         started_at: Instant,
         progress: &Swap<ActiveToolProgress>,
@@ -1293,13 +1317,13 @@ impl ModelRun {
             }
             (refused, _) => refused,
         };
-        let refused = if refused.is_none() {
+        let refused = if refused.is_none() && loop_guard.is_some() {
             nanocode_agent_core::loop_guard::check(
                 loop_guard,
                 &nanocode_agent_core::loop_guard::GuardInvocation {
                     session_id: session_id.to_owned(),
                     root_session_id: guard_root.to_owned(),
-                    turn_id: turn_id.to_owned(),
+                    turn_id: guard_turn.to_owned(),
                     event: nanocode_agent_core::loop_guard::GuardEvent::BeforeTool {
                         call_id: call.call_id.clone(),
                         name: qualified_name.clone(),

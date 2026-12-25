@@ -48,6 +48,13 @@ pub enum Mutation {
     LegacyRestoreSplicesLiveTools,
     ChildInheritsParentSessionCacheKey,
     ServedTierIgnored,
+    ToolFileOmitted,
+    InputFileUngated,
+    ViewPdfDecodedAsImage,
+    NestedPdfHidden,
+    CompactionWithoutTemplate,
+    CompactionUsageDropped,
+    CancelLeavesToolUnsettled,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -102,4 +109,20 @@ pub fn mutate(mutation: Mutation) {
 
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
+}
+
+static INPUT_FILES_RELEASED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn release_input_files(released: bool) {
+    INPUT_FILES_RELEASED.store(released, Ordering::SeqCst);
+}
+
+pub fn input_files_released() -> bool {
+    INPUT_FILES_RELEASED.load(Ordering::Relaxed)
+}
+
+#[doc(hidden)]
+pub fn standard_tool_policy() -> std::sync::Arc<dyn nanocode_tool_host::CodeModeToolPolicy> {
+    crate::builtin_tools::code_mode_policy::standard_tool_policy()
 }

@@ -975,6 +975,40 @@ impl State {
         });
         facts.commit(fact).await.map(drop)
     }
+
+    pub(super) async fn fact_result_unknown(
+        &self,
+        id: &str,
+        content: &ToolResultContent,
+        tool_name: Option<&str>,
+    ) -> Result<()> {
+        let Some(facts) = self.facts() else {
+            return Ok(());
+        };
+        let open = facts
+            .read({
+                let id = id.to_owned();
+                move |fold| {
+                    fold.open_call(&id)
+                        .is_some_and(|call| call.intended && !call.output)
+                }
+            })
+            .await?;
+        if !open {
+            return Ok(());
+        }
+        let output =
+            crate::durability::tool_output_raw(content, true, None).map_err(provider_error)?;
+        let fact = Fact::EffectResult(EffectResult {
+            call_id: id.to_owned(),
+            output,
+            duration_ns: None,
+            status: Some("unknown".to_owned()),
+            tool: tool_name.map(str::to_owned),
+            structured_result: None,
+        });
+        facts.commit(fact).await.map(drop)
+    }
 }
 
 pub(super) fn missing_record(error: &NanocodeError) -> bool {

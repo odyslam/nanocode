@@ -27,7 +27,7 @@ use crate::input::{framed, keyed_id};
 use crate::kept::Kept;
 use crate::open::Walk;
 use crate::task::GateTask;
-use crate::turns::{SnapshotTurns, TurnCursor, TurnIndex};
+use crate::turns::{SnapshotTurns, TurnCursor, TurnFact, TurnIndex};
 use crate::waypoints::Waypoints;
 use crate::writer::{Batch, GateSession, GatesError, Policy};
 use nanocode_tool_host::effects::EffectClass;
@@ -350,7 +350,7 @@ impl FactSeq {
     }
 }
 
-fn inlined(fact: OwnedFact<Box<RawValue>>) -> StoredFact {
+pub(crate) fn inlined(fact: OwnedFact<Box<RawValue>>) -> StoredFact {
     match fact {
         Fact::Base(base) => Fact::Base(Base {
             state: base.state,
@@ -404,7 +404,10 @@ fn inlined(fact: OwnedFact<Box<RawValue>>) -> StoredFact {
 }
 
 const fn names_turn(fact: &StoredFact) -> bool {
-    matches!(fact, Fact::Input(_) | Fact::Marker(Marker::Status { .. }))
+    matches!(
+        fact,
+        Fact::Input(_) | Fact::ModelOut(_) | Fact::Marker(Marker::Status { .. })
+    )
 }
 
 fn first_gate(live: &LiveContext) -> u64 {
@@ -431,7 +434,8 @@ fn covers(
     let Ok(covered) = usize::try_from(turns.entries) else {
         return false;
     };
-    turns.window == window
+    turns.includes_outputs
+        && turns.window == window
         && covered <= entries
         && first_gate(live) == turns.first
         && last_entry(live, covered) == turns.last
@@ -578,11 +582,16 @@ impl GateSession {
                             continue;
                         }
                         let output = self.resolve_ref(&result.output, &blobs)?;
-                        match self.view(call, block, output, extract, tools) {
+                        let unknown = result.status.as_deref() == Some("unknown");
+                        match (!unknown)
+                            .then(|| self.view(call, block, output, extract, tools))
+                            .flatten()
+                        {
                             Some((status, view)) => self.reproduced(call, block, status, view)?,
                             None => {
                                 let (status, bytes) =
                                     extract.result_bytes(output).map_err(GatesError::Facts)?;
+                                let status = if unknown { Status::Unknown } else { status };
                                 self.result(call, block, status, &bytes)?;
                             }
                         }
@@ -684,7 +693,7 @@ impl GateSession {
                     call_id: result.call_id,
                     output: resolve(result.output)?,
                     duration_ns: None,
-                    status: None,
+                    status: result.status,
                     tool: None,
                     structured_result: None,
                 })
@@ -764,12 +773,17 @@ impl GateSession {
                 if self.facts.resulted.contains(&(call, block)) {
                     return Ok(());
                 }
-                match self.view(call, block, &result.output, extract, tools) {
+                let unknown = result.status.as_deref() == Some("unknown");
+                match (!unknown)
+                    .then(|| self.view(call, block, &result.output, extract, tools))
+                    .flatten()
+                {
                     Some((status, view)) => self.reproduced(call, block, status, view)?,
                     None => {
                         let (status, bytes) = extract
                             .result_bytes(&result.output)
                             .map_err(GatesError::Facts)?;
+                        let status = if unknown { Status::Unknown } else { status };
                         self.result(call, block, status, &bytes)?;
                     }
                 }
@@ -830,6 +844,38 @@ impl GateSession {
                     self.facts.closed();
                     keys.update(nanocode_sync::Map::clear);
                     return Ok(());
+                }
+                if !crate::sim::mutated(crate::sim::Mutation::CancelLeavesExecuting) {
+                    let waiting: Vec<(u64, u64)> = match self.writer()?.turn() {
+                        nanocode_gatelog::Turn::Executing { waiting, .. } => {
+                            let close_unsettled = matches!(
+                                outcome,
+                                FactOutcome::Cancelled | FactOutcome::Failed
+                            ) || waiting
+                                .iter()
+                                .all(|call| self.facts.resulted.contains(&(call.call, call.block)));
+                            if close_unsettled {
+                                waiting.iter().map(|call| (call.call, call.block)).collect()
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                        _ => Vec::new(),
+                    };
+                    if !waiting.is_empty() {
+                        let unknown = extract
+                            .failed(crate::open::UNKNOWN_OUTCOME)
+                            .and_then(|json| extract.result(&json))
+                            .map(|(_, bytes)| bytes)
+                            .map_err(GatesError::Facts)?;
+                        for (call, block) in waiting {
+                            self.result(call, block, Status::Unknown, &unknown)?;
+                            self.facts.resulted.insert((call, block));
+                            if let Some(id) = self.facts.id_of(call, block) {
+                                keys.remove_if(id, |_| true);
+                            }
+                        }
+                    }
                 }
                 if let Some(cost) = cost_usd {
                     self.value(ValueKind::TurnCost, cost.to_le_bytes().to_vec())?;
@@ -1183,11 +1229,13 @@ impl GateSession {
             },
         );
         self.turn_facts_between(&mut cursor, from, entries, extract, &mut |fact| {
-            index.apply(&inlined(fact), window);
+            index.apply_turn(fact, window);
+            Ok(())
         })
         .await?;
         let live = self.writer()?.live();
         Ok(SnapshotTurns {
+            includes_outputs: true,
             window,
             first: first_gate(live),
             entries: entries as u64,
@@ -1244,7 +1292,8 @@ impl GateSession {
             from as usize
         };
         self.turn_facts_between(&mut cursor, from, entries, extract, &mut |fact| {
-            index.apply(&inlined(fact), window);
+            index.apply_turn(fact, window);
+            Ok(())
         })
         .await?;
         if tail {
@@ -1263,16 +1312,19 @@ impl GateSession {
         keys: &AtomMap<String, Key>,
     ) -> Result<(TurnIndex, u64), GatesError> {
         let window = self.turn_window();
-        let fold = move |index: &mut TurnIndex, fact: &StoredFact| index.apply(fact, window);
+        let fold = move |index: &mut TurnIndex, fact: TurnFact<'_>| {
+            index.apply_turn(fact, window);
+            Ok(())
+        };
         let Some((index, last)) = self.indexed_turns(extract).await? else {
             return self
-                .turns_folded(TurnIndex::default(), extract, tools, keys, fold)
+                .turn_evidence_folded(TurnIndex::default(), extract, tools, keys, fold)
                 .await;
         };
         crate::sim::turn_index_used();
         if crate::sim::turn_index_verified() {
             let (folded, _) = self
-                .turns_folded(TurnIndex::default(), extract, tools, keys, fold)
+                .turn_evidence_folded(TurnIndex::default(), extract, tools, keys, fold)
                 .await?;
             if folded.digest() != index.digest() {
                 return Err(GatesError::Facts(format!(
@@ -1403,16 +1455,52 @@ impl GateSession {
     /// turns never holds them all.
     pub(crate) async fn turns_folded<S: Send>(
         &mut self,
-        mut state: S,
+        state: S,
         extract: &dyn Extract,
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
         mut fold: impl FnMut(&mut S, &StoredFact) + Send,
     ) -> Result<(S, u64), GatesError> {
-        let mut each = |state: &mut S, fact: &StoredFact| {
-            if names_turn(fact) {
-                fold(state, fact);
+        self.turn_evidence_folded(state, extract, tools, keys, |state, fact| {
+            match fact {
+                TurnFact::Fact(fact) => fold(state, fact),
+                TurnFact::Output { turn, blocks } => {
+                    let response = extract.response(blocks).map_err(GatesError::Facts)?;
+                    fold(
+                        state,
+                        &Fact::ModelOut(ModelOut {
+                            turn: turn.to_owned(),
+                            response: Value::Inline(response),
+                            content: None,
+                            duration_ns: None,
+                            attempt: None,
+                            time_to_first_event_ns: None,
+                            time_to_first_output_ns: None,
+                            replayed: false,
+                        }),
+                    );
+                }
             }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn turn_evidence_folded<S: Send>(
+        &mut self,
+        mut state: S,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+        mut fold: impl FnMut(&mut S, TurnFact<'_>) -> Result<(), GatesError> + Send,
+    ) -> Result<(S, u64), GatesError> {
+        let mut each = |state: &mut S, fact: TurnFact<'_>| {
+            if let TurnFact::Fact(fact) = fact
+                && !names_turn(fact)
+            {
+                return Ok(());
+            }
+            fold(state, fact)
         };
         if matches!(self.log.retained, Retained::Unread)
             && self.log.trimmed.is_none()
@@ -1424,10 +1512,8 @@ impl GateSession {
                 && self.held_entries.0 == self.held_entries.1
                 && self.held_entries.1 == entries;
             if held_matches || !crate::sim::mutated(crate::sim::Mutation::ReplyWhenOpen) {
-                self.turn_facts(entries, extract, &mut |fact| {
-                    each(&mut state, &inlined(fact));
-                })
-                .await?;
+                self.turn_facts(entries, extract, &mut |fact| each(&mut state, fact))
+                    .await?;
                 let last = if held_matches {
                     self.held
                         .as_ref()
@@ -1456,12 +1542,10 @@ impl GateSession {
             None
         };
         if let Some(entries) = turn_entries {
-            self.turn_facts(entries, extract, &mut |fact| {
-                each(&mut state, &inlined(fact));
-            })
-            .await?;
+            self.turn_facts(entries, extract, &mut |fact| each(&mut state, fact))
+                .await?;
             for (_, fact) in &self.log.tail {
-                each(&mut state, fact);
+                each(&mut state, TurnFact::Fact(fact))?;
             }
             return Ok((state, self.log.last));
         }
@@ -1480,24 +1564,22 @@ impl GateSession {
             _ => None,
         };
         if let Some(entries) = held_entries {
-            self.turn_facts(entries, extract, &mut |fact| {
-                each(&mut state, &inlined(fact));
-            })
-            .await?;
+            self.turn_facts(entries, extract, &mut |fact| each(&mut state, fact))
+                .await?;
         } else if let Some(released) = self.log.released {
             for fact in self
                 .rebuild_prefix(released.base, released.entries, extract, tools)
                 .await?
             {
-                each(&mut state, &inlined(fact));
+                each(&mut state, TurnFact::Fact(&inlined(fact)))?;
             }
         } else {
             for (_, fact) in &self.log.prefix {
-                each(&mut state, fact);
+                each(&mut state, TurnFact::Fact(fact))?;
             }
         }
         for (_, fact) in &self.log.tail {
-            each(&mut state, fact);
+            each(&mut state, TurnFact::Fact(fact))?;
         }
         Ok((state, self.log.last))
     }
@@ -1854,6 +1936,20 @@ pub(crate) fn stored(error: GatesError) -> StoreError {
     }
 }
 
+const FAMILY_ONLY: u8 = 0;
+const PINNED: u8 = 1;
+const REPLACED: u8 = 2;
+
+fn follow_replacement(mut log: Arc<GateFactLog>) -> Arc<GateFactLog> {
+    while log.lifecycle.load(Ordering::Acquire) == REPLACED {
+        let Some(next) = log.replacement.get() else {
+            break;
+        };
+        log = Arc::clone(next);
+    }
+    log
+}
+
 pub struct GateFactLog {
     pub(crate) config: Arc<GateConfig>,
     session: Session,
@@ -1863,7 +1959,10 @@ pub struct GateFactLog {
     frontier: Frontier,
     pub(crate) keys: Arc<AtomMap<String, Key>>,
     index: Option<Arc<SessionIndex>>,
+    families: Option<Arc<Atom<BTreeMap<String, Arc<dyn Extract>>>>>,
     bound: std::sync::OnceLock<Arc<dyn Extract>>,
+    lifecycle: std::sync::atomic::AtomicU8,
+    replacement: std::sync::OnceLock<Arc<GateFactLog>>,
     pins: bool,
     acked: Atom<HashSet<String>>,
     running: Atom<HashSet<String>>,
@@ -1909,7 +2008,10 @@ impl GateFactLog {
             frontier: frontier(),
             keys: Arc::new(AtomMap::new()),
             index: None,
+            families: None,
             bound: std::sync::OnceLock::new(),
+            lifecycle: std::sync::atomic::AtomicU8::new(FAMILY_ONLY),
+            replacement: std::sync::OnceLock::new(),
             pins: false,
             acked: Atom::new(HashSet::new()),
             running: Atom::new(HashSet::new()),
@@ -1922,12 +2024,90 @@ impl GateFactLog {
         Arc::clone(self.bound.get().unwrap_or(&self.config.extract))
     }
 
-    pub fn bind(&self, extract: &Arc<dyn Extract>) -> Result<(), GatesError> {
-        let current = self.bound.get_or_init(|| match self.task.get() {
-            Some(_) => self.extract(),
+    async fn lookup_family(&self) -> Result<Option<Arc<dyn Extract>>, StoreError> {
+        if self.bound.get().is_some()
+            && !(crate::sim::mutated(crate::sim::Mutation::FamilyResolveRereadsLive)
+                && self.lifecycle.load(Ordering::Acquire) == FAMILY_ONLY)
+        {
+            return Ok(None);
+        }
+        let (Some(index), Some(families)) = (&self.index, &self.families) else {
+            return Ok(None);
+        };
+        if families.read(BTreeMap::is_empty) {
+            return Ok(None);
+        }
+        let Some(family) = index.family(self.session.id()).await? else {
+            return Ok(None);
+        };
+        Ok(families.read(|known| known.get(&family).cloned()))
+    }
+
+    fn lock_read(&self, family: Option<Arc<dyn Extract>>) -> Arc<dyn Extract> {
+        if crate::sim::mutated(crate::sim::Mutation::FamilyResolveLocksBeforeOpen)
+            && let Some(extract) = family
+        {
+            let _ = self.bound.set(Arc::clone(&extract));
+            return extract;
+        }
+        if let Some(existing) = self.bound.get() {
+            return Arc::clone(existing);
+        }
+        if family.is_none() || crate::sim::mutated(crate::sim::Mutation::FamilyResolvePinsBound) {
+            let _ = self.lifecycle.compare_exchange(
+                FAMILY_ONLY,
+                PINNED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        Arc::clone(
+            self.bound
+                .get_or_init(|| family.unwrap_or_else(|| Arc::clone(&self.config.extract))),
+        )
+    }
+
+    async fn write_extract(&self) -> Result<Arc<dyn Extract>, GatesError> {
+        let family = self.lookup_family().await?;
+        match self.lifecycle.compare_exchange(
+            FAMILY_ONLY,
+            PINNED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) | Err(PINNED) => {}
+            Err(_) => {
+                return Err(GatesError::Facts(format!(
+                    "session {} was rebound to another extractor",
+                    self.session.id()
+                )));
+            }
+        }
+        Ok(Arc::clone(
+            self.bound
+                .get_or_init(|| family.unwrap_or_else(|| Arc::clone(&self.config.extract))),
+        ))
+    }
+
+    fn bind_or_keep(&self, extract: &Arc<dyn Extract>) -> bool {
+        let chosen = self.bound.get_or_init(|| match self.task.get() {
+            Some(_) => Arc::clone(&self.config.extract),
             None => Arc::clone(extract),
         });
-        if std::ptr::addr_eq(Arc::as_ptr(current), Arc::as_ptr(extract)) {
+        std::ptr::addr_eq(Arc::as_ptr(chosen), Arc::as_ptr(extract))
+            && matches!(
+                self.lifecycle.compare_exchange(
+                    FAMILY_ONLY,
+                    PINNED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ),
+                Ok(_) | Err(PINNED)
+            )
+    }
+
+    pub fn bind(&self, extract: &Arc<dyn Extract>) -> Result<(), GatesError> {
+        if self.bind_or_keep(extract) {
             return Ok(());
         }
         Err(GatesError::Facts(format!(
@@ -1936,13 +2116,23 @@ impl GateFactLog {
         )))
     }
 
+    async fn read_extract(&self) -> Result<Arc<dyn Extract>, StoreError> {
+        if crate::sim::mutated(crate::sim::Mutation::FamilyResolveRereadsLive)
+            && let Some(extract) = self.lookup_family().await?
+        {
+            return Ok(extract);
+        }
+        Ok(self.extract())
+    }
+
     async fn pinned(&self) -> Result<(), StoreError> {
         if !self.pins || crate::sim::mutated(crate::sim::Mutation::BoundaryUnpinned) {
             return Ok(());
         }
+        let extract = self.write_extract().await.map_err(stored)?;
         let task = self.task().await.map_err(stored)?;
         task.pin(
-            self.extract(),
+            extract,
             Arc::clone(&self.config.tools),
             Arc::clone(&self.keys),
             self.running.read(Clone::clone),
@@ -1978,6 +2168,7 @@ impl GateFactLog {
 
     async fn task_inner(&self) -> Result<&GateTask, GatesError> {
         self.absent_at_replay.store(false, Ordering::Release);
+        let family = self.lookup_family().await?;
         self.task
             .get_or_try_init(|| async {
                 let mut opened = GateSession::open(
@@ -1990,13 +2181,14 @@ impl GateFactLog {
                     opened.decoded_chunks = pre.decoded_chunks;
                 }
                 let task = GateTask::from_session(opened, self.config.workspace.clone())?;
-                task.tool_uses(self.extract()).await?;
+                task.tool_uses(self.lock_read(family.clone())).await?;
                 Ok(task)
             })
             .await
     }
 
     async fn task_for_append(&self, after: Option<u64>) -> Result<&GateTask, GatesError> {
+        let extract = self.write_extract().await?;
         if self.task.get().is_none()
             && after.is_none_or(|a| a == 0)
             && self.config.store.next_epoch(0).is_some()
@@ -2011,7 +2203,7 @@ impl GateFactLog {
                         self.config.policy,
                     );
                     let task = GateTask::from_session(fresh, self.config.workspace.clone())?;
-                    task.tool_uses(self.extract()).await?;
+                    task.tool_uses(Arc::clone(&extract)).await?;
                     Ok(task)
                 })
                 .await;
@@ -2025,6 +2217,7 @@ impl GateFactLog {
         prefetched: Vec<(nanocode_gatelog::Hash, Vec<u8>)>,
         prefetched_chunks: Vec<(nanocode_gatelog::ChunkKey, Vec<u8>)>,
     ) -> Result<&GateTask, GatesError> {
+        let extract = self.write_extract().await?;
         self.absent_at_replay.store(false, Ordering::Release);
         self.task
             .get_or_try_init(|| async {
@@ -2038,7 +2231,7 @@ impl GateFactLog {
                     prefetched_chunks,
                 )
                 .await?;
-                task.tool_uses(self.extract()).await?;
+                task.tool_uses(Arc::clone(&extract)).await?;
                 Ok(task)
             })
             .await
@@ -2051,6 +2244,7 @@ impl GateFactLog {
         if crate::sim::mutated(crate::sim::Mutation::ResumableReread) {
             return self.task().await;
         }
+        let extract = self.write_extract().await?;
         self.absent_at_replay.store(false, Ordering::Release);
         self.task
             .get_or_try_init(|| async {
@@ -2062,7 +2256,7 @@ impl GateFactLog {
                     resumable,
                 )
                 .await?;
-                task.tool_uses(self.extract()).await?;
+                task.tool_uses(Arc::clone(&extract)).await?;
                 Ok(task)
             })
             .await
@@ -2072,6 +2266,7 @@ impl GateFactLog {
         if crate::sim::mutated(crate::sim::Mutation::TakeoverUnclaimed) {
             return Ok(());
         }
+        let _ = self.write_extract().await?;
         self.task().await?.claim().await
     }
 
@@ -2096,14 +2291,21 @@ impl GateFactLog {
     /// gate, such as replying that a turn was accepted, and keeps no durable
     /// copy of what it answered for, calls this first.
     pub async fn ack(&self) -> Result<Option<Committed>, GatesError> {
+        if self.lifecycle.load(Ordering::Acquire) != PINNED {
+            return Ok(None);
+        }
         self.apply(None).await?;
         self.task().await?.ack().await
     }
 
     pub(crate) async fn apply(&self, call: Option<String>) -> Result<(), GatesError> {
+        if call.is_none() && self.lifecycle.load(Ordering::Acquire) != PINNED {
+            return Ok(());
+        }
+        let extract = self.write_extract().await?;
         let task = self.task().await?;
         task.apply(
-            self.extract(),
+            extract,
             Arc::clone(&self.config.tools),
             Arc::clone(&self.keys),
             call,
@@ -2120,6 +2322,7 @@ impl GateFactLog {
         reader: &Frontier,
         wanted: Option<(&str, u32)>,
     ) -> Result<(Replay, u64), StoreError> {
+        let family = self.lookup_family().await?;
         let preloaded = self.preloaded.take();
         let task = if self.task.get().is_none()
             && !crate::sim::mutated(crate::sim::Mutation::ReplayedUntipped)
@@ -2156,7 +2359,10 @@ impl GateFactLog {
                         .await?;
                         session.decoded_chunks = pre.decoded_chunks;
                         let task = GateTask::from_session(session, workspace)?;
-                        task.tool_uses(self.extract()).await?;
+                        let extract = self.lock_read(family.clone());
+                        if !crate::sim::mutated(crate::sim::Mutation::PreloadedToolsUnbound) {
+                            task.tool_uses(extract).await?;
+                        }
                         Ok(task)
                     })
                     .await
@@ -2193,7 +2399,7 @@ impl GateFactLog {
                             .get_or_try_init(|| async {
                                 let session = slot.take().expect("open_if_present session once");
                                 let task = GateTask::from_session(session, workspace)?;
-                                task.tool_uses(self.extract()).await?;
+                                task.tool_uses(self.lock_read(family.clone())).await?;
                                 Ok(task)
                             })
                             .await
@@ -2205,11 +2411,12 @@ impl GateFactLog {
         } else {
             self.task().await.map_err(stored)?
         };
+        let extract = self.read_extract().await?;
         let (replay, last) = task
             .replay(
                 Arc::clone(reader),
                 wanted.map(|(family, format)| (family.to_owned(), format)),
-                self.extract(),
+                extract,
                 Arc::clone(&self.config.tools),
                 Arc::clone(&self.keys),
             )
@@ -2224,9 +2431,10 @@ impl GateFactLog {
         visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R + Send + 'static,
     ) -> Result<R, StoreError> {
         let task = self.task().await.map_err(stored)?;
+        let extract = self.read_extract().await?;
         let (visited, last) = task
             .visit(
-                self.extract(),
+                extract,
                 Arc::clone(&self.config.tools),
                 Arc::clone(&self.keys),
                 visit,
@@ -2319,10 +2527,11 @@ impl GateFactLog {
     }
 
     async fn persisted(&self, snapshot: Snapshot) -> Result<(), StoreError> {
+        let extract = self.write_extract().await.map_err(stored)?;
         let task = self.task().await.map_err(stored)?;
         task.keep(
             snapshot,
-            self.extract(),
+            extract,
             Arc::clone(&self.config.tools),
             Arc::clone(&self.keys),
         )
@@ -2511,6 +2720,7 @@ pub struct GateFacts {
     config: Arc<GateConfig>,
     logs: AtomMap<String, Arc<GateFactLog>>,
     index: Arc<SessionIndex>,
+    families: Arc<Atom<BTreeMap<String, Arc<dyn Extract>>>>,
     pub(crate) calls: AtomMap<String, String>,
     pins: bool,
     #[cfg(not(nanocode_gates_only))]
@@ -2533,6 +2743,7 @@ impl GateFacts {
             config: Arc::new(config),
             logs: AtomMap::new(),
             index,
+            families: Arc::new(Atom::default()),
             calls: AtomMap::new(),
             pins: false,
         }
@@ -2548,8 +2759,163 @@ impl GateFacts {
         &self.config
     }
 
+    fn make_log(&self, state: &str) -> Arc<GateFactLog> {
+        let mut made = GateFactLog::new(Arc::clone(&self.config), Session::new(state));
+        made.index = Some(Arc::clone(&self.index));
+        made.families = Some(Arc::clone(&self.families));
+        made.pins = self.pins;
+        Arc::new(made)
+    }
+
+    fn current_log(&self, state: &str) -> Option<Arc<GateFactLog>> {
+        self.logs.get(state).map(follow_replacement)
+    }
+
+    fn bind_session_mutated(
+        &self,
+        state: &str,
+        extract: &Arc<dyn Extract>,
+        strict: bool,
+    ) -> Result<(), GatesError> {
+        let bound = self.logs.update(|logs| {
+            let result = if let Some(existing) = logs.get(state) {
+                if existing.bind_or_keep(extract) {
+                    true
+                } else if existing
+                    .lifecycle
+                    .compare_exchange(FAMILY_ONLY, REPLACED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let fresh = self.make_log(state);
+                    let _ = fresh.bind_or_keep(extract);
+                    logs.insert(state.to_owned(), fresh);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                let fresh = self.make_log(state);
+                let _ = fresh.bind_or_keep(extract);
+                logs.insert(state.to_owned(), fresh);
+                true
+            };
+            if crate::sim::take_log_contention() {
+                let _ = self
+                    .logs
+                    .insert("__contended__".to_owned(), self.make_log("__contended__"));
+            }
+            result
+        });
+        if !bound && strict {
+            return Err(GatesError::Facts(format!(
+                "session {state} already reads its gate log with another backend's extractor"
+            )));
+        }
+        Ok(())
+    }
+
+    fn bind_session(
+        &self,
+        state: &str,
+        extract: &Arc<dyn Extract>,
+        strict: bool,
+    ) -> Result<(), GatesError> {
+        if crate::sim::mutated(crate::sim::Mutation::FamilyBindMutatesInsideCas) {
+            return self.bind_session_mutated(state, extract, strict);
+        }
+        loop {
+            let Some(existing) = self.logs.get(state) else {
+                let fresh = self.make_log(state);
+                let _ = fresh.bind_or_keep(extract);
+                let inserted = self.logs.update(|logs| {
+                    if crate::sim::take_log_contention() {
+                        let _ = self
+                            .logs
+                            .insert("__contended__".to_owned(), self.make_log("__contended__"));
+                    }
+                    if logs.contains_key(state) {
+                        false
+                    } else {
+                        logs.insert(state.to_owned(), Arc::clone(&fresh));
+                        true
+                    }
+                });
+                if inserted {
+                    return Ok(());
+                }
+                continue;
+            };
+            if existing.bind_or_keep(extract) {
+                return Ok(());
+            }
+            let lifecycle = existing.lifecycle.load(Ordering::Acquire);
+            if lifecycle == FAMILY_ONLY {
+                let candidate = self.make_log(state);
+                let _ = candidate.bind_or_keep(extract);
+                let winner = Arc::clone(existing.replacement.get_or_init(|| candidate));
+                match existing.lifecycle.compare_exchange(
+                    FAMILY_ONLY,
+                    REPLACED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) | Err(REPLACED) => {
+                        let installed = self.logs.update(|logs| {
+                            if crate::sim::take_log_contention() {
+                                let _ = self.logs.insert(
+                                    "__contended__".to_owned(),
+                                    self.make_log("__contended__"),
+                                );
+                            }
+                            if logs
+                                .get(state)
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &existing))
+                            {
+                                logs.insert(state.to_owned(), Arc::clone(&winner));
+                                true
+                            } else {
+                                logs.get(state)
+                                    .is_some_and(|cur| Arc::ptr_eq(cur, &winner))
+                            }
+                        });
+                        if installed && winner.bind_or_keep(extract) {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    Err(_) => {}
+                }
+            } else if lifecycle == REPLACED {
+                if let Some(winner) = existing.replacement.get() {
+                    let winner = Arc::clone(winner);
+                    self.logs.update(|logs| {
+                        if logs
+                            .get(state)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &existing))
+                        {
+                            logs.insert(state.to_owned(), Arc::clone(&winner));
+                        }
+                    });
+                }
+                continue;
+            }
+            if strict {
+                return Err(GatesError::Facts(format!(
+                    "session {state} already reads its gate log with another backend's extractor"
+                )));
+            }
+            return Ok(());
+        }
+    }
+
     pub fn bind(&self, state: &str, extract: &Arc<dyn Extract>) -> Result<(), GatesError> {
-        self.log(state).bind(extract)
+        self.bind_session(state, extract, true)
+    }
+
+    pub fn register_family(&self, family: &str, extract: Arc<dyn Extract>) {
+        self.families.update(|families| {
+            families.insert(family.to_owned(), Arc::clone(&extract));
+        });
     }
 
     #[must_use]
@@ -2557,10 +2923,49 @@ impl GateFacts {
         Arc::clone(&self.config.extract)
     }
 
+    #[must_use]
+    pub fn extract_for(&self, state: &str) -> Arc<dyn Extract> {
+        if !crate::sim::mutated(crate::sim::Mutation::FamilyResolveRereadsLive)
+            && let Some(extract) = self
+                .current_log(state)
+                .and_then(|log| log.bound.get().cloned())
+        {
+            return extract;
+        }
+        if let Some(extract) = self.bound(state) {
+            return extract;
+        }
+        if let Some(family) = self.index.family_cached(state)
+            && let Some(extract) = self.families.read(|known| known.get(&family).cloned())
+        {
+            return extract;
+        }
+        self.extract()
+    }
+
+    async fn resolve_readonly(&self, state: &str) -> Result<Arc<dyn Extract>, StoreError> {
+        if let Some(extract) = self
+            .current_log(state)
+            .and_then(|log| log.bound.get().cloned())
+        {
+            return Ok(extract);
+        }
+        if !self.families.read(BTreeMap::is_empty)
+            && let Some(family) = self.index.family(state).await?
+            && let Some(extract) = self.families.read(|known| known.get(&family).cloned())
+        {
+            if crate::sim::mutated(crate::sim::Mutation::FamilyResolvePinsBound) {
+                let _ = self.log(state).bind_or_keep(&extract);
+            }
+            return Ok(extract);
+        }
+        Ok(self.extract())
+    }
+
     pub async fn ack(&self) -> Result<(), GatesError> {
         let logs: Vec<Arc<GateFactLog>> = self.logs.update(|logs| logs.values().cloned().collect());
         for log in logs {
-            if log.task.get().is_some() {
+            if log.task.get().is_some() && log.lifecycle.load(Ordering::Acquire) == PINNED {
                 log.ack().await?;
             }
         }
@@ -2573,7 +2978,10 @@ impl GateFacts {
 
     #[must_use]
     pub fn bound(&self, state: &str) -> Option<Arc<dyn Extract>> {
-        self.logs.get(state)?.bound.get().cloned()
+        let log = self.current_log(state)?;
+        (log.lifecycle.load(Ordering::Acquire) == PINNED)
+            .then(|| log.bound.get().cloned())
+            .flatten()
     }
 
     #[must_use]
@@ -2583,7 +2991,7 @@ impl GateFacts {
     }
 
     pub async fn reopen(&self, state: &str) -> Result<bool, GatesError> {
-        let Some(log) = self.logs.get(state) else {
+        let Some(log) = self.current_log(state) else {
             return Ok(false);
         };
         let Some(task) = log.task.get() else {
@@ -2600,20 +3008,17 @@ impl GateFacts {
 
     #[must_use]
     pub fn log(&self, state: &str) -> Arc<GateFactLog> {
-        if let Some(log) = self.logs.get(state) {
+        if let Some(log) = self.current_log(state) {
             return log;
         }
-        let mut made = GateFactLog::new(Arc::clone(&self.config), Session::new(state));
-        made.index = Some(Arc::clone(&self.index));
-        made.pins = self.pins;
-        let made = Arc::new(made);
-        self.logs.update(|logs| {
+        let made = self.make_log(state);
+        follow_replacement(self.logs.update(|logs| {
             if let Some(log) = logs.get(state) {
                 return Arc::clone(log);
             }
             logs.insert(state.to_owned(), Arc::clone(&made));
             Arc::clone(&made)
-        })
+        }))
     }
 }
 
@@ -2630,7 +3035,35 @@ impl FactLogs for GateFacts {
         state: String,
         summary: StateSummary,
     ) -> StoreFuture<'_, Result<(), StoreError>> {
-        Box::pin(async move { self.index.describe(&state, summary).await })
+        Box::pin(async move {
+            if let Some(parent) = summary.parent.as_deref()
+                && let Some(extract) = self.bound(parent)
+            {
+                match summary.attributes.get("origin").map(String::as_str) {
+                    Some("fork") => self.bind(&state, &extract).map_err(stored)?,
+                    Some("subagent") if self.index.same_family(parent, &summary).await? => {
+                        if crate::sim::mutated(crate::sim::Mutation::FamilyDescribedBypassesReplace)
+                        {
+                            let log = self.log(&state);
+                            if log.bound.get().is_some() {
+                                let _ = log.lifecycle.compare_exchange(
+                                    FAMILY_ONLY,
+                                    PINNED,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                );
+                            } else {
+                                let _ = log.bind_or_keep(&extract);
+                            }
+                        } else {
+                            let _ = self.bind_session(&state, &extract, false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.index.describe(&state, summary).await
+        })
     }
 
     fn history(
@@ -2638,13 +3071,10 @@ impl FactLogs for GateFacts {
         state: String,
     ) -> StoreFuture<'_, Result<Option<serde_json::Value>, StoreError>> {
         Box::pin(async move {
-            crate::open::history(
-                &*self.config.store,
-                &Session::new(state),
-                &*self.config.extract,
-            )
-            .await
-            .map_err(stored)
+            let extract = self.resolve_readonly(&state).await?;
+            crate::open::history(&*self.config.store, &Session::new(state), &*extract)
+                .await
+                .map_err(stored)
         })
     }
 
@@ -2653,11 +3083,12 @@ impl FactLogs for GateFacts {
         state: String,
     ) -> StoreFuture<'_, Result<Option<nanocode_durability_core::FactHistory>, StoreError>> {
         Box::pin(async move {
+            let extract = self.resolve_readonly(&state).await?;
             let (history, opened) = crate::open::history_typed(
                 Arc::clone(&self.config.store) as Arc<dyn GateStore>,
                 &Session::new(state.clone()),
                 self.config.policy,
-                &*self.config.extract,
+                &*extract,
             )
             .await
             .map_err(stored)?;
@@ -2678,7 +3109,8 @@ impl FactLogs for GateFacts {
                 return Ok(None);
             }
             let log = self.log(&state);
-            let extract = log.extract();
+            let _ = log.task().await.map_err(stored)?;
+            let extract = log.read_extract().await?;
             let passes = log
                 .visit(move |facts| {
                     let mut passes: Vec<(String, Option<String>)> = Vec::new();
@@ -2734,7 +3166,7 @@ impl FactLogs for GateFacts {
             if crate::sim::mutated(crate::sim::Mutation::SteerReadFromOperations) {
                 return Ok(None);
             }
-            if let Some(log) = self.logs.get(&state)
+            if let Some(log) = self.current_log(&state)
                 && let Some(task) = log.task.get()
             {
                 log.sync().await.map_err(stored)?;
@@ -2871,6 +3303,42 @@ impl SessionIndex {
                 Ok::<_, StoreError>(Atom::new(sessions))
             })
             .await
+    }
+
+    async fn same_family(&self, parent: &str, child: &StateSummary) -> Result<bool, StoreError> {
+        let Some(family) = child.attributes.get("family") else {
+            return Ok(false);
+        };
+        Ok(self.sessions().await?.read(|sessions| {
+            sessions
+                .known
+                .get(parent)
+                .and_then(|entry| entry.summary.as_ref())
+                .and_then(|summary| summary.attributes.get("family"))
+                == Some(family)
+        }))
+    }
+
+    async fn family(&self, state_id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self.sessions().await?.read(|sessions| {
+            sessions
+                .known
+                .get(state_id)
+                .and_then(|known| known.summary.as_ref())
+                .and_then(|summary| summary.attributes.get("family"))
+                .cloned()
+        }))
+    }
+
+    fn family_cached(&self, state_id: &str) -> Option<String> {
+        self.sessions.get()?.read(|sessions| {
+            sessions
+                .known
+                .get(state_id)
+                .and_then(|known| known.summary.as_ref())
+                .and_then(|summary| summary.attributes.get("family"))
+                .cloned()
+        })
     }
 
     async fn summary(&self, state_id: &str) -> Result<Option<StateSummary>, StoreError> {

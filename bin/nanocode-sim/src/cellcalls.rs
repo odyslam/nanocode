@@ -1,4 +1,6 @@
+mod dropped;
 mod lazy;
+mod restart;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -73,11 +75,26 @@ pub enum CellCallsMutation {
     UnsharedToolMetadata,
     FailureDropsDelivered,
     ForceRemote10sYield,
+    RestartClosesLink,
     CellsUngated,
+    UnrecordedCallRuns,
+    FailedSaveForgets,
+    OverflowForgets,
+    UnmarkedSkipsMarker,
+    AbandonForgetsJournal,
+    DroppedReplayable,
+    DroppedKept,
+    WriteOnlySinkClaimsEmpty,
+    DroppedFoldsSuffix,
+    StoppedSaveAllowsCall,
+    CancelReusesCellId,
+    BeginTurnDrainsLate,
+    FinishedAdvancesReturned,
+    ConcurrentLoadSkipsWait,
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 32] = [
         Self::None,
         Self::CrossResults,
         Self::RootRecoveryUnbound,
@@ -94,7 +111,22 @@ impl CellCallsMutation {
         Self::UnsharedToolMetadata,
         Self::FailureDropsDelivered,
         Self::ForceRemote10sYield,
+        Self::RestartClosesLink,
         Self::CellsUngated,
+        Self::UnrecordedCallRuns,
+        Self::FailedSaveForgets,
+        Self::OverflowForgets,
+        Self::UnmarkedSkipsMarker,
+        Self::AbandonForgetsJournal,
+        Self::DroppedReplayable,
+        Self::DroppedKept,
+        Self::WriteOnlySinkClaimsEmpty,
+        Self::DroppedFoldsSuffix,
+        Self::StoppedSaveAllowsCall,
+        Self::CancelReusesCellId,
+        Self::BeginTurnDrainsLate,
+        Self::FinishedAdvancesReturned,
+        Self::ConcurrentLoadSkipsWait,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -121,7 +153,22 @@ impl CellCallsMutation {
             Self::UnsharedToolMetadata => "unshared_tool_metadata",
             Self::FailureDropsDelivered => "failure_drops_delivered",
             Self::ForceRemote10sYield => "force_remote_10s_yield",
+            Self::RestartClosesLink => "restart_closes_link",
             Self::CellsUngated => "cells_ungated",
+            Self::UnrecordedCallRuns => "unrecorded_call_runs",
+            Self::FailedSaveForgets => "failed_save_forgets",
+            Self::OverflowForgets => "overflow_forgets",
+            Self::UnmarkedSkipsMarker => "unmarked_skips_marker",
+            Self::AbandonForgetsJournal => "abandon_forgets_journal",
+            Self::DroppedReplayable => "dropped_replayable",
+            Self::DroppedKept => "dropped_kept",
+            Self::WriteOnlySinkClaimsEmpty => "write_only_sink_claims_empty",
+            Self::DroppedFoldsSuffix => "dropped_folds_suffix",
+            Self::StoppedSaveAllowsCall => "stopped_save_allows_call",
+            Self::CancelReusesCellId => "cancel_reuses_cell_id",
+            Self::BeginTurnDrainsLate => "begin_turn_drains_late",
+            Self::FinishedAdvancesReturned => "finished_advances_returned",
+            Self::ConcurrentLoadSkipsWait => "concurrent_load_skips_wait",
         }
     }
 
@@ -326,6 +373,20 @@ const fn code_mode_mutation(mutation: CellCallsMutation) -> CodeModeMutation {
         CellCallsMutation::UnsharedToolMetadata => CodeModeMutation::UnsharedToolMetadata,
         CellCallsMutation::FailureDropsDelivered => CodeModeMutation::FailureDropsDelivered,
         CellCallsMutation::ForceRemote10sYield => CodeModeMutation::ForceRemote10sYield,
+        CellCallsMutation::UnrecordedCallRuns => CodeModeMutation::UnrecordedCallRuns,
+        CellCallsMutation::FailedSaveForgets => CodeModeMutation::FailedSaveForgets,
+        CellCallsMutation::OverflowForgets => CodeModeMutation::OverflowForgets,
+        CellCallsMutation::UnmarkedSkipsMarker => CodeModeMutation::UnmarkedSkipsMarker,
+        CellCallsMutation::AbandonForgetsJournal => CodeModeMutation::AbandonForgetsJournal,
+        CellCallsMutation::DroppedReplayable => CodeModeMutation::DroppedReplayable,
+        CellCallsMutation::DroppedKept => CodeModeMutation::DroppedKept,
+        CellCallsMutation::WriteOnlySinkClaimsEmpty => CodeModeMutation::WriteOnlySinkClaimsEmpty,
+        CellCallsMutation::DroppedFoldsSuffix => CodeModeMutation::DroppedFoldsSuffix,
+        CellCallsMutation::StoppedSaveAllowsCall => CodeModeMutation::StoppedSaveAllowsCall,
+        CellCallsMutation::CancelReusesCellId => CodeModeMutation::CancelReusesCellId,
+        CellCallsMutation::BeginTurnDrainsLate => CodeModeMutation::BeginTurnDrainsLate,
+        CellCallsMutation::FinishedAdvancesReturned => CodeModeMutation::FinishedAdvancesReturned,
+        CellCallsMutation::ConcurrentLoadSkipsWait => CodeModeMutation::ConcurrentLoadSkipsWait,
         _ => CodeModeMutation::None,
     }
 }
@@ -1686,61 +1747,12 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
     );
     let tools = CellTools::encode(&[json!({ "kind": "function", "name": "t", "tool_name": "t" })])
         .expect("the cell tool encodes");
-    mutate_engine(if mutation == CellCallsMutation::ImageNotInflated {
-        EngineMutation::ImageNotInflated
-    } else {
-        EngineMutation::None
-    });
-    let embedded = embedded_snapshot_loads()
-        .map_err(|error| format!("the embedded Code Mode image does not load: {error}"));
-    let admitted = crate::host::entered(seed, &Clock::new(), || admission(seed, mutation));
-    let observed = {
-        let clock = Clock::new();
-        crate::host::entered(seed, &clock, || observer_save(seed, mutation, &clock))
-    };
-    let overlapped = nested_concurrency(seed, mutation);
-    let idle = {
-        let clock = Clock::new();
-        crate::host::entered(seed, &clock, || idle_catalog(seed, mutation, &clock))
-    };
-    let reopened = {
-        let clock = Clock::new();
-        crate::host::entered(seed, &clock, || finished_reopen(seed, mutation, &clock))
-    };
-    let registry = {
-        let clock = Clock::new();
-        crate::host::entered(seed, &clock, || idle_registry(seed, mutation, &clock))
-    };
-    let shared = {
-        let clock = Clock::new();
-        crate::host::entered(seed, &clock, || shared_registry(seed, mutation, &clock))
-    };
-    let lazy = {
-        let clock = Clock::new();
-        crate::host::entered(seed, &clock, || {
-            lazy::lazy_gate(seed, &clock, mutation == CellCallsMutation::CellsUngated)
-        })
-    };
-    let remote_yield = {
-        let clock = Clock::new();
-        crate::host::entered(seed, &clock, || {
-            remote_default_yield(seed, mutation, &clock)
-        })
-    };
+    let checked = runtime_checks(seed, mutation);
     crate::host::enter(seed, &Clock::new());
     let mut host = EmbeddedHost::spawn().expect("the embedded host starts");
     let mut digest = fnv(FNV_OFFSET, shape.as_bytes());
 
-    let wrong = embedded
-        .and_then(|()| admitted)
-        .and_then(|()| observed)
-        .and_then(|()| overlapped)
-        .and_then(|()| idle)
-        .and_then(|()| reopened)
-        .and_then(|()| registry)
-        .and_then(|()| shared)
-        .and_then(|()| remote_yield)
-        .and_then(|()| lazy)
+    let wrong = checked
         .and_then(|()| root_recovery(seed, mutation))
         .and_then(|()| held_journals(seed, mutation))
         .and_then(|()| severed_cell(seed, mutation))
@@ -1769,6 +1781,52 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         },
         wrong,
     }
+}
+
+fn clocked(seed: u64, check: impl FnOnce(&Clock) -> Result<(), String>) -> Result<(), String> {
+    let clock = Clock::new();
+    crate::host::entered(seed, &clock, || check(&clock))
+}
+
+fn runtime_checks(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
+    mutate_engine(if mutation == CellCallsMutation::ImageNotInflated {
+        EngineMutation::ImageNotInflated
+    } else {
+        EngineMutation::None
+    });
+    let embedded = embedded_snapshot_loads()
+        .map_err(|error| format!("the embedded Code Mode image does not load: {error}"));
+    let admitted = crate::host::entered(seed, &Clock::new(), || admission(seed, mutation));
+    let observed = clocked(seed, |clock| observer_save(seed, mutation, clock));
+    let overlapped = nested_concurrency(seed, mutation);
+    let idle = clocked(seed, |clock| idle_catalog(seed, mutation, clock));
+    let reopened = clocked(seed, |clock| finished_reopen(seed, mutation, clock));
+    let registry = clocked(seed, |clock| idle_registry(seed, mutation, clock));
+    let shared = clocked(seed, |clock| shared_registry(seed, mutation, clock));
+    let ungated = mutation == CellCallsMutation::CellsUngated;
+    let lazy = clocked(seed, |clock| lazy::lazy_gate(seed, clock, ungated));
+    let remote_restart = crate::host::entered(seed, &Clock::new(), || {
+        restart::run(mutation == CellCallsMutation::RestartClosesLink)
+    });
+    let remote_yield = clocked(seed, |clock| remote_default_yield(seed, mutation, clock));
+    let dropped = clocked(seed, |clock| {
+        mutate_code_mode(code_mode_mutation(mutation));
+        let checked = dropped::dropped(seed, clock);
+        mutate_code_mode(CodeModeMutation::None);
+        checked
+    });
+    embedded
+        .and_then(|()| admitted)
+        .and_then(|()| observed)
+        .and_then(|()| overlapped)
+        .and_then(|()| idle)
+        .and_then(|()| reopened)
+        .and_then(|()| registry)
+        .and_then(|()| shared)
+        .and_then(|()| remote_yield)
+        .and_then(|()| remote_restart)
+        .and_then(|()| lazy)
+        .and_then(|()| dropped)
 }
 
 pub fn judge(

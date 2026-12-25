@@ -166,7 +166,8 @@ impl ResponsesRetryPolicy {
             && !crate::sim::mutated(crate::sim::Mutation::CheckpointMissingNoFallback);
         let advice = failure.retry_advice;
         if failure.responses_error().is_some_and(|error| {
-            error.is_terminal_provider_error()
+            error.retry_refused()
+                || error.is_terminal_provider_error()
                 || error.is_empty_incomplete()
                 || error.cut_output().is_some()
         }) {
@@ -319,7 +320,12 @@ impl ResponsesRetryPolicy {
                 error_class,
                 delay_ns: duration_ns(delay),
                 server_requested_delay: advice.is_some_and(|advice| advice.server_delay.is_some()),
-                opens_new_socket: !checkpoint_missing,
+                opens_new_socket: self.standard_transport.is_some_and(|transport| {
+                    matches!(
+                        request.effective_transport(transport),
+                        ResponsesTransport::WebSocket
+                    )
+                }),
                 replay_mode: "full_history",
                 connection_generation: failure.connection_generation,
                 error: &message,
@@ -377,12 +383,7 @@ fn reconnectable(error: &ResponsesError) -> bool {
     {
         return false;
     }
-    match error {
-        ResponsesError::HttpRejected { status, .. }
-        | ResponsesError::HandshakeRejected { status, .. } => !matches!(status, 400 | 429),
-        ResponsesError::Api { .. } => true,
-        _ => error.retry_advice().is_some(),
-    }
+    error.retry_advice().is_some()
 }
 
 const fn reconnect_delay(reconnect: u32) -> Duration {

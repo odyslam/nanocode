@@ -92,6 +92,7 @@ pub(super) fn run(
             esc_armed: None,
             shells: Vec::new(),
             stashed_draft: None,
+            host_edit: None,
             dragging: None,
             autoscroll_at: None,
             clock_deadline: None,
@@ -113,6 +114,10 @@ pub(super) fn run(
                 ..crate::slash::Slash::default()
             },
         };
+        if launch.vim || launch.style.vim {
+            app.composer
+                .set_editor_mode(nanocode_tui::composer::EditorMode::Vim);
+        }
         if !terminal.options().alternate_screen {
             app.transcript.keep_scrollback();
         }
@@ -130,6 +135,7 @@ pub(super) fn run(
         if let Some(notices) = app.host.config.clients.notifying() {
             forward_notices(notices, app.tx.clone());
         }
+        app.welcome_wallet();
         crate::update::notify(app.tx.clone());
         if let Some(updates) = app.host.runtime.take_subagent_updates() {
             forward_subagents(updates, app.tx.clone());

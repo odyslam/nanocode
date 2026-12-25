@@ -30,10 +30,22 @@ mod computer;
 mod gate_sessions;
 #[cfg(not(target_family = "wasm"))]
 pub use gate_sessions::{GateLogs, gate_sessions};
+pub mod acp;
 #[cfg(not(target_family = "wasm"))]
 mod process_routes;
 #[cfg(not(target_family = "wasm"))]
 mod runners;
+pub mod sim;
+pub mod tool_display;
+
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+#[must_use]
+pub fn cell_journal_sink(
+    store: SharedStore,
+) -> Arc<dyn nanocode_tool_host::code_mode::CellJournalSink> {
+    cell_journals::DurableCellJournals::new(store)
+}
 
 #[derive(Clone)]
 pub struct Defaults<C, A, F = ()> {
@@ -287,7 +299,7 @@ impl HostServices for Services {
                     if tools.cell_journals().is_none() {
                         tools = tools.with_cell_journals(
                             nanocode_tool_host::code_mode::CellJournals::with_sink(
-                                cell_journals::DurableCellJournals::new(store.clone()),
+                                cell_journal_sink(store.clone()),
                             ),
                         );
                     }
@@ -497,20 +509,20 @@ fn default_gates<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinF
                     match F::home_gates(home) {
                         Some(open) => open.await,
                         None => Err(nanocode_durability::StoreError::Backend(
-                            "no default gate store: give the runtime builder durability"
-                                .to_owned(),
+                            "no default gate store: give the runtime builder durability".to_owned(),
                         )),
                     }
                 })
             })
             .join()
             .map_err(|_| {
-                nanocode_durability::StoreError::Backend(
-                    "opening the gate log panicked".to_owned(),
-                )
+                nanocode_durability::StoreError::Backend("opening the gate log panicked".to_owned())
             })?
     })?;
     let (_, logs) = gate_sessions(gates, first);
+    for (family, extract) in extracts {
+        logs.facts().register_family(family.as_str(), extract);
+    }
     Ok(Arc::clone(logs.facts()))
 }
 

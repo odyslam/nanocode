@@ -2177,7 +2177,16 @@ impl State {
                 result = self.call_tool(id, name, called, handler, events, (cursor, cancel, None, cell)) => result?,
                 () = cancel.cancelled() => match self.abandoned(id).await? {
                     Some(settled) => settled,
-                    None => unknown(),
+                    None => {
+                        let result = unknown();
+                        if !cancel.stopped()
+                            && !crate::sim::mutated(crate::sim::Mutation::CancelLeavesToolUnsettled)
+                        {
+                            let content = ToolResultContent::Text(StartedToolCall::REASON.into());
+                            self.fact_result_unknown(id, &content, Some(name)).await?;
+                        }
+                        result
+                    }
                 },
             }
         } else if self.code_only

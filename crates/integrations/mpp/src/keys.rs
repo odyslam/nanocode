@@ -10,9 +10,9 @@ use std::{
 
 use nanocode_sync::Atom;
 use nanocode_tempo::{
-    Address, CallScope, ClientData, KeyAuthorization, KeychainSignature, P256Signature,
-    PrimitiveSignature, SelectorRule, SignatureType, SignedKeyAuthorization, SigningKey,
-    TempoSignature, TempoTransaction, sha256,
+    AccountSignature, Address, Call, CallScope, ClientData, ConfigurableAccountSignature,
+    KeyAuthorization, P256Signature, PrimitiveSignature, SelectorRule, SignatureType,
+    SignedKeyAuthorization, SigningKey, TempoSignature, TempoTransaction, hex, sha256,
 };
 use serde::Deserialize;
 
@@ -458,6 +458,30 @@ impl fmt::Debug for AccessKey {
 }
 
 impl AccessKey {
+    pub(crate) fn wallet(account: Address, signer: KeySigner) -> Self {
+        Self {
+            account,
+            address: signer.address(),
+            chain_id: tx::CHAIN_ID,
+            signer,
+            key_authorization: None,
+            reservations: Reservations::default(),
+        }
+    }
+
+    pub(crate) fn mode(&self) -> super::signing::TempoSigningMode {
+        use super::signing::{KeychainVersion, TempoSigningMode};
+
+        if self.account == self.address {
+            return TempoSigningMode::Direct;
+        }
+        TempoSigningMode::Keychain {
+            wallet: self.account,
+            key_authorization: self.key_authorization.clone(),
+            version: KeychainVersion::V2,
+        }
+    }
+
     pub(crate) const fn account(&self) -> Address {
         self.account
     }
@@ -472,10 +496,6 @@ impl AccessKey {
 
     pub(crate) const fn signature_type(&self) -> SignatureType {
         self.signer.signature_type()
-    }
-
-    pub(crate) fn key_authorization(&self) -> Option<&SignedKeyAuthorization> {
-        self.key_authorization.as_deref()
     }
 
     pub(crate) fn sign_hash(&self, hash: &[u8; WORD]) -> Result<PrimitiveSignature, KeyError> {
@@ -549,7 +569,7 @@ impl AccessKey {
                 actual: key_id,
             });
         }
-        request.key_id = Some(self.address);
+        request.key_id = (self.account != self.address).then_some(self.address);
         let signature_type = self.signer.signature_type();
         if let Some(key_type) = request.key_type
             && key_type != signature_type
@@ -601,8 +621,9 @@ impl AccessKey {
             }
             transaction.key_authorization = Some(expected.clone());
         }
+        let mode = self.mode();
         let signing_hash =
-            KeychainSignature::signing_hash(&transaction.signature_hash(), &self.account);
+            super::signing::effective_signing_hash(transaction.signature_hash(), &mode);
         let primitive = self.signer.sign_hash(&signing_hash)?;
         match transaction.key_authorization.as_ref() {
             Some(authorization) => self.reservations.reserve(AuthorizationIdentity {
@@ -618,10 +639,7 @@ impl AccessKey {
         }
         Ok(SignedTransaction {
             transaction,
-            signature: TempoSignature::Keychain(KeychainSignature {
-                account: self.account,
-                signature: primitive,
-            }),
+            signature: super::signing::build_tempo_signature_primitive(primitive, &mode),
         })
     }
 
@@ -736,6 +754,18 @@ impl Accounts {
         }
     }
 
+    pub(crate) fn wallet_agent(&self) -> Option<Address> {
+        match &self.source {
+            Source::Local {
+                account,
+                signer,
+                key_authorization: None,
+                ..
+            } if signer.address() != *account => Some(signer.address()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn authorization_reservation(&self) -> Option<AuthorizationReservation> {
         let Source::Local {
             account,
@@ -788,7 +818,7 @@ impl Accounts {
                     account,
                     chain_id,
                     (None, None),
-                    None,
+                    CallIntent::Unspecified,
                     unix_now(),
                     &self.reservations,
                 )
@@ -826,7 +856,7 @@ impl Accounts {
                     account,
                     chain_id,
                     (request.key_id, request.key_type),
-                    calls.as_deref(),
+                    CallIntent::Transaction(calls.as_deref()),
                     unix_now(),
                     &self.reservations,
                 )
@@ -1038,7 +1068,12 @@ pub(crate) fn recover_primitive(
 }
 
 pub(crate) fn recover_signer(signed: &SignedKeyAuthorization) -> Option<Address> {
-    recover_primitive(&signed.signature, &signed.authorization.signature_hash())
+    match &signed.signature {
+        AccountSignature::Primitive(signature) => {
+            recover_primitive(signature, &signed.authorization.signature_hash())
+        }
+        AccountSignature::Configurable(_) => None,
+    }
 }
 
 pub(crate) fn unix_now() -> u64 {
@@ -1051,6 +1086,11 @@ pub(crate) fn unix_now() -> u64 {
 struct IntentCall<'a> {
     to: Option<Address>,
     input: &'a [u8],
+}
+
+enum CallIntent<'a> {
+    Unspecified,
+    Transaction(Option<&'a [IntentCall<'a>]>),
 }
 
 fn request_calls(request: &TempoTransactionRequest) -> Option<Vec<IntentCall<'_>>> {
@@ -1100,6 +1140,12 @@ pub(crate) fn call_scopes_allow(
         Some(rule.recipients.contains(&recipient))
     })()
     .unwrap_or(false)
+}
+
+pub(crate) fn calls_allowed(scopes: Option<&[CallScope]>, calls: &[Call]) -> bool {
+    calls
+        .iter()
+        .all(|call| call_scopes_allow(scopes, &call.to, &call.input))
 }
 
 fn scopes_match(scopes: Option<&[CallScope]>, calls: Option<&[IntentCall<'_>]>) -> bool {
@@ -1190,9 +1236,21 @@ pub(crate) fn rpc_authorization(
         is_admin: false,
         account: value.account.map(|account| account.0),
     };
+    let signature = match value.signature.as_str() {
+        Some(rlp) => {
+            let signature = hex::decode(rlp)
+                .and_then(ConfigurableAccountSignature::from_rlp)
+                .map_err(PersistedKeyError::InvalidConfigurableSignature)?;
+            if authorization.account != Some(signature.account()) {
+                return Err(PersistedKeyError::ConfigurableAccountMismatch);
+            }
+            AccountSignature::Configurable(signature)
+        }
+        None => AccountSignature::Primitive(accounts::rpc_signature(&value.signature)?),
+    };
     Ok(SignedKeyAuthorization {
         authorization,
-        signature: accounts::rpc_signature(&value.signature)?,
+        signature,
     })
 }
 
@@ -1213,7 +1271,7 @@ fn select_access_key(
     account: Address,
     chain_id: u64,
     requested_key: (Option<Address>, Option<SignatureType>),
-    calls: Option<&[IntentCall<'_>]>,
+    intent: CallIntent<'_>,
     now: u64,
     reservations: &Reservations,
 ) -> Result<AccessKey, AccountsError> {
@@ -1229,7 +1287,8 @@ fn select_access_key(
         return Err(missing);
     };
     let authorization = &signed.authorization;
-    if preferred.is_some_and(|preferred| preferred != signer.address())
+    if signer.address() == account
+        || preferred.is_some_and(|preferred| preferred != signer.address())
         || signature_type.is_some_and(|expected| signer.signature_type() != expected)
         || authorization.key_id != signer.address()
         || authorization.chain_id != chain_id
@@ -1242,8 +1301,10 @@ fn select_access_key(
     {
         return Err(missing);
     }
-    let should_match_scopes = preferred.is_none() || calls.is_some();
-    if should_match_scopes && !scopes_match(authorization.allowed_calls.as_deref(), calls) {
+    if let CallIntent::Transaction(calls) = intent
+        && (preferred.is_none() || calls.is_some())
+        && !scopes_match(authorization.allowed_calls.as_deref(), calls)
+    {
         return Err(missing);
     }
     Ok(AccessKey {

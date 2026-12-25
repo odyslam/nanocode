@@ -7,6 +7,7 @@ mod lifecycle;
 pub(crate) mod responses;
 mod side;
 mod state;
+mod title;
 mod tool_calls;
 mod turn;
 
@@ -15,6 +16,7 @@ use images::*;
 use lifecycle::*;
 use responses::*;
 pub(crate) use state::ContinuationPolicy;
+pub(crate) use title::generate_title;
 use state::*;
 use tool_calls::*;
 
@@ -141,6 +143,12 @@ impl TurnEnding {
     fn requested(&self) -> bool {
         self.requested.read(|key| *key == Some(self.key))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CancelKind {
+    User,
+    Stop,
 }
 
 pub(crate) enum ModelTurnOutcome {
@@ -498,25 +506,31 @@ impl ModelRun {
         }
     }
 
+    fn guard_turn_id(&self) -> String {
+        self.execution_steps
+            .as_ref()
+            .map(|steps| steps.operation_id().to_owned())
+            .unwrap_or_else(|| {
+                self.events
+                    .turn_id()
+                    .unwrap_or(self.events.request_id())
+                    .to_owned()
+            })
+    }
+
     async fn guard(
         &mut self,
         event: nanocode_agent_core::loop_guard::GuardEvent,
     ) -> Result<nanocode_agent_core::loop_guard::GuardDecision> {
+        let Some(guard) = self.loop_guard.as_deref() else {
+            return Ok(nanocode_agent_core::loop_guard::GuardDecision::allow());
+        };
         nanocode_agent_core::loop_guard::check(
-            self.loop_guard.as_deref(),
+            Some(guard),
             &nanocode_agent_core::loop_guard::GuardInvocation {
                 session_id: self.events.request_id().to_owned(),
                 root_session_id: self.guard_root.clone(),
-                turn_id: self
-                    .execution_steps
-                    .as_ref()
-                    .map(|steps| steps.operation_id().to_owned())
-                    .unwrap_or_else(|| {
-                        self.events
-                            .turn_id()
-                            .unwrap_or(self.events.request_id())
-                            .to_owned()
-                    }),
+                turn_id: self.guard_turn_id(),
                 event,
             },
         )

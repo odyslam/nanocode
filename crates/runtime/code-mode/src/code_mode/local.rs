@@ -426,9 +426,7 @@ impl CodeModeHost for LocalCells {
             session.turn.fetch_add(1, Ordering::AcqRel);
         }
         if let Some(journals) = &self.journals {
-            let journals = journals.clone();
-            let session_id = session_id.to_owned();
-            super::spawn(async move { journals.forget_finished(&session_id).await });
+            super::spawn(journals.forget_finished(session_id));
         }
     }
 
@@ -534,7 +532,7 @@ fn unrecorded(
     call_id: &str,
 ) -> Result<Option<CodeModeExecution>, CodeModeHostError> {
     match recovered {
-        None if runtime.never_recorded(session_id, call_id) => Err(CodeModeHostError::unsent(
+        None if runtime.never_recorded(session_id, call_id) => Err(CodeModeHostError::unrecorded(
             "the cell recorded no call before its host stopped, so none of its calls ran",
         )),
         recovered => Ok(recovered),

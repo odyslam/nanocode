@@ -321,6 +321,7 @@ dependencies = [
  "nanocode-platform",
  "nanocode-process-contracts",
  "nanocode-sync",
+ "nanocode-sys",
  "nanocode-tool-contracts",
  "nanocode-tool-host",
  "nanocode-tools",
@@ -508,9 +509,11 @@ dependencies = [
  "nanocode-gatelog",
  "nanocode-gates",
  "nanocode-http",
+ "nanocode-image",
  "nanocode-platform",
  "nanocode-process-contracts",
  "nanocode-sync",
+ "nanocode-sys",
  "nanocode-tls",
  "nanocode-tool-contracts",
  "nanocode-tool-host",
@@ -623,6 +626,7 @@ name = "nanocode-cli"
 version = "1.0.0"
 dependencies = [
  "nanocode",
+ "nanocode-agent",
  "nanocode-agent-host",
  "nanocode-arguments",
  "nanocode-compression",

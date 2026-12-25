@@ -12,7 +12,7 @@ use crate::tools::tool_output_to_pi_content;
 use crate::types::{
     CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind,
     default_context_window, default_max_output_tokens, estimate_messages_tokens,
-    has_preservable_reasoning,
+    estimate_model_messages_tokens, has_preservable_reasoning,
 };
 use nanocode_agent_core::loop_guard::{GuardDecision, GuardEvent};
 use nanocode_agent_core::{
@@ -625,6 +625,14 @@ fn prompt_to_contents(prompt: &Prompt) -> Vec<PiContent> {
                             });
                         }
                     }
+                    UserInput::File {
+                        file_data,
+                        filename,
+                    } => {
+                        if !crate::sim::mutated(crate::sim::Mutation::PromptFileDropped) {
+                            blocks.push(PiContent::from_file_data(file_data, filename.as_deref()));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -725,26 +733,31 @@ fn collect_tool_specs(
         .try_model_specs(session_id)
         .map_err(NanocodeError::InvalidRequest)?;
     for def in defs {
-        if let ToolDefinition::Function {
-            name,
-            description,
-            parameters,
-            ..
-        } = def
-        {
-            let name_str = name.to_string();
-            if name_str == "hands" {
-                continue;
-            }
-            let schema = serde_json::to_value(&parameters)
-                .unwrap_or_else(|_| json!({ "type": "object", "properties": {} }));
-            names.insert(name_str.clone());
-            raw.push(PiToolSpec {
-                name: name_str,
-                description: description.to_string(),
-                parameters: schema,
-            });
+        let (name, description, parameters) = match def {
+            ToolDefinition::Function {
+                name,
+                description,
+                parameters,
+                ..
+            } => (name, description, parameters),
+            ToolDefinition::ToolSearch {
+                description,
+                parameters,
+                ..
+            } => ("tool_search".into(), description, parameters),
+            _ => continue,
+        };
+        if name.as_ref() == "hands" {
+            continue;
         }
+        let schema = serde_json::to_value(&parameters)
+            .unwrap_or_else(|_| json!({ "type": "object", "properties": {} }));
+        names.insert(name.to_string());
+        raw.push(PiToolSpec {
+            name: name.into(),
+            description: description.to_string(),
+            parameters: schema,
+        });
     }
 
     let mut specs = Vec::new();
@@ -961,6 +974,30 @@ async fn execute_routed_tool(
     }
 }
 
+const MAX_PI_EVENT_RESULT_BYTES: usize = 64 * 1024;
+
+fn pi_result_text(content: &[PiContent]) -> String {
+    let mut out = String::new();
+    for block in content {
+        if let PiContent::Text { text } = block {
+            if !out.is_empty() && !out.ends_with('\n') && !text.starts_with('\n') {
+                out.push('\n');
+            }
+            let rem = MAX_PI_EVENT_RESULT_BYTES.saturating_sub(out.len());
+            if rem == 0 {
+                break;
+            }
+            if text.len() <= rem {
+                out.push_str(text);
+            } else {
+                out.push_str(&text[..text.floor_char_boundary(rem)]);
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn emit_event(events: &AgentEventPublisher, kind: AgentEventKind, payload: Value) {
     if let Ok(encoded) = EventPayload::encode(&payload) {
         let _ = events.publish_next(kind, encoded);
@@ -1071,6 +1108,7 @@ impl Inner {
     #[allow(clippy::too_many_arguments)]
     async fn call_model(
         &self,
+        model: &str,
         system_prompt: &str,
         messages: &[PiMessage],
         specs: &[PiToolSpec],
@@ -1080,12 +1118,11 @@ impl Inner {
         events: &AgentEventPublisher,
     ) -> Result<PiModelResponse> {
         let model_call_index = self.model_calls.fetch_add(1, Ordering::AcqRel);
-        let model = self.model_name();
         let max_tokens = self
             .config
             .max_output_tokens
             .unwrap_or_else(|| default_max_output_tokens(model));
-        match self.provider_kind() {
+        match ProviderKind::for_model(model) {
             ProviderKind::Anthropic => {
                 let sender = self
                     .config
@@ -1247,10 +1284,36 @@ impl Inner {
         }
     }
 
+    async fn generate_title(
+        &self,
+        content: String,
+        model: ModelSelection,
+    ) -> Result<Option<String>> {
+        let Some(input) = nanocode_agent_core::title::input(&content) else {
+            return Ok(None);
+        };
+        let (runtime, _events) =
+            nanocode_agent_core::backend::BackendRuntime::new(self.config.session_id.clone());
+        let response = self
+            .call_model(
+                &model.model,
+                nanocode_agent_core::title::INSTRUCTIONS,
+                &[PiMessage::user_text(input)],
+                &[],
+                Thinking::Low,
+                None,
+                CacheRetention::None,
+                &runtime.events(),
+            )
+            .await?;
+        Ok(nanocode_agent_core::title::parse(&response.text()))
+    }
+
     async fn compact_messages(
         &self,
         messages: &mut Vec<PiMessage>,
         events: &AgentEventPublisher,
+        instructions: Option<&str>,
     ) -> Result<()> {
         let Some(plan) = plan_compaction_split(messages, DEFAULT_KEEP_RECENT_TOKENS) else {
             return Ok(());
@@ -1263,6 +1326,13 @@ impl Inner {
             .map(|start| &messages[start..split_idx])
             .unwrap_or(&[]);
 
+        let summary_input = |mut prompt: String| {
+            if let Some(text) = instructions {
+                prompt.push_str("\n\n## Compact Instructions\n");
+                prompt.push_str(text);
+            }
+            PiMessage::user_text(prompt)
+        };
         let summary_body = if let Some(turn_start) = plan.turn_start_idx {
             let history_text = if history_msgs.is_empty() {
                 plan.previous_summary
@@ -1273,8 +1343,9 @@ impl Inner {
                 let prompt = build_compaction_prompt(&transcript, plan.previous_summary.as_deref());
                 let resp = self
                     .call_model(
+                        self.model_name(),
                         SUMMARIZATION_SYSTEM_PROMPT,
-                        &[PiMessage::user_text(prompt)],
+                        &[summary_input(prompt)],
                         &[],
                         Thinking::Low,
                         None,
@@ -1289,8 +1360,9 @@ impl Inner {
             let prefix_prompt = build_turn_prefix_prompt(&prefix_transcript);
             let prefix_resp = self
                 .call_model(
+                    self.model_name(),
                     SUMMARIZATION_SYSTEM_PROMPT,
-                    &[PiMessage::user_text(prefix_prompt)],
+                    &[summary_input(prefix_prompt)],
                     &[],
                     Thinking::Low,
                     None,
@@ -1306,8 +1378,9 @@ impl Inner {
             let prompt = build_compaction_prompt(&transcript, plan.previous_summary.as_deref());
             let resp = self
                 .call_model(
+                    self.model_name(),
                     SUMMARIZATION_SYSTEM_PROMPT,
-                    &[PiMessage::user_text(prompt)],
+                    &[summary_input(prompt)],
                     &[],
                     Thinking::Low,
                     None,
@@ -1340,20 +1413,23 @@ impl Inner {
         name: &str,
         arguments: &Value,
         context: ToolContext<'_>,
+        guard_turn_id: &str,
     ) -> std::result::Result<(Vec<PiContent>, bool), String> {
-        self.config
-            .handle
-            .check_guard(
-                context.turn_id().unwrap_or_default(),
-                GuardEvent::BeforeTool {
-                    call_id: context.call_id().to_owned(),
-                    name: name.to_owned(),
-                    input: arguments.to_string(),
-                },
-            )
-            .await
-            .and_then(GuardDecision::admitted)
-            .map_err(|error| error.to_string())?;
+        if self.config.handle.loop_guard().is_some() {
+            self.config
+                .handle
+                .check_guard(
+                    guard_turn_id,
+                    GuardEvent::BeforeTool {
+                        call_id: context.call_id().to_owned(),
+                        name: name.to_owned(),
+                        input: arguments.to_string(),
+                    },
+                )
+                .await
+                .and_then(GuardDecision::admitted)
+                .map_err(|error| error.to_string())?;
+        }
         execute_routed_tool(runtime, route, name, arguments, context).await
     }
 
@@ -1654,6 +1730,10 @@ impl Inner {
         }
 
         let accepted_turn_id = events.turn_id().unwrap_or(events.request_id()).to_owned();
+        let guard_turn_id = prompt
+            .request_id
+            .clone()
+            .unwrap_or_else(|| accepted_turn_id.clone());
         let mut steer_index: u64 = 0;
         if !resuming_turn {
             emit_event(
@@ -1681,7 +1761,7 @@ impl Inner {
 
         let guard_context = self
             .guard(
-                &accepted_turn_id,
+                &guard_turn_id,
                 if resuming_turn {
                     GuardEvent::Resume
                 } else {
@@ -1754,7 +1834,7 @@ impl Inner {
         let resumed_completed_text = match resumed_completed_text {
             Some(text) => match self
                 .guard(
-                    &accepted_turn_id,
+                    &guard_turn_id,
                     GuardEvent::TurnStop {
                         message: text.clone(),
                     },
@@ -1858,6 +1938,7 @@ impl Inner {
                             &call.name,
                             &call.arguments,
                             ctx,
+                            &guard_turn_id,
                         );
                         let cancel_tool = cancel.wait();
                         match select(Box::pin(tool_fut), Box::pin(cancel_tool)).await {
@@ -1883,6 +1964,7 @@ impl Inner {
                             "tool": call.name,
                             "status": if is_error { "failed" } else { "completed" },
                             "duration_ns": tool_duration_ns,
+                            "result": pi_result_text(&result_content),
                         }),
                     );
                     if let Ok(output_raw) = serde_json::value::to_raw_value(&json!({
@@ -1928,7 +2010,7 @@ impl Inner {
             || matches!(outcome, Err(NanocodeError::TurnCancelled));
         for _round in 0..if skip_rounds { 0 } else { MAX_ROUNDS_PER_TURN } {
             if let Err(error) = self
-                .guard(&accepted_turn_id, GuardEvent::Resume, &cancel)
+                .guard(&guard_turn_id, GuardEvent::Resume, &cancel)
                 .await
                 .and_then(GuardDecision::admitted)
             {
@@ -2063,13 +2145,13 @@ impl Inner {
                     .await;
             }
 
-            let mut est_now = estimate_messages_tokens(&messages);
+            let mut est_now = estimate_model_messages_tokens(self.model_name(), &messages);
             let est_tokens = calibrated_tokens(est_now, last_input_tokens, last_est_tokens);
             if context_window > DEFAULT_RESERVE_TOKENS
                 && est_tokens > context_window.saturating_sub(DEFAULT_RESERVE_TOKENS)
             {
-                let _ = self.compact_messages(&mut messages, &events).await;
-                let after_est = estimate_messages_tokens(&messages);
+                let _ = self.compact_messages(&mut messages, &events, None).await;
+                let after_est = estimate_model_messages_tokens(self.model_name(), &messages);
                 if after_est < est_now {
                     est_now = after_est;
                     last_input_tokens = 0;
@@ -2090,6 +2172,7 @@ impl Inner {
             let model_started = nanocode_platform::now();
             let model_result = {
                 let model_fut = self.call_model(
+                    self.model_name(),
                     &system_prompt,
                     &messages,
                     &specs,
@@ -2111,9 +2194,14 @@ impl Inner {
                         && overflow_recoveries < MAX_OVERFLOW_COMPACTION_RECOVERIES
                     {
                         overflow_recoveries += 1;
-                        let before_est = estimate_messages_tokens(&messages);
-                        if self.compact_messages(&mut messages, &events).await.is_ok()
-                            && estimate_messages_tokens(&messages) < before_est
+                        let before_est =
+                            estimate_model_messages_tokens(self.model_name(), &messages);
+                        if self
+                            .compact_messages(&mut messages, &events, None)
+                            .await
+                            .is_ok()
+                            && estimate_model_messages_tokens(self.model_name(), &messages)
+                                < before_est
                         {
                             last_input_tokens = 0;
                             last_est_tokens = 0;
@@ -2195,7 +2283,7 @@ impl Inner {
             let reported_context = response.usage.context_tokens();
             if reported_context > 0 {
                 last_input_tokens = reported_context;
-                last_est_tokens = estimate_messages_tokens(&messages);
+                last_est_tokens = estimate_model_messages_tokens(self.model_name(), &messages);
                 self.last_input_tokens
                     .store(last_input_tokens, Ordering::Release);
                 self.last_est_tokens
@@ -2260,7 +2348,7 @@ impl Inner {
                 }
                 match self
                     .guard(
-                        &accepted_turn_id,
+                        &guard_turn_id,
                         GuardEvent::TurnStop {
                             message: text.clone(),
                         },
@@ -2353,6 +2441,7 @@ impl Inner {
                         .unwrap_or(ToolRoute::Direct);
                     let cancel = Arc::clone(&cancel);
                     let turn_id = accepted_turn_id.as_str();
+                    let guard_turn_id = guard_turn_id.as_str();
                     async move {
                         let tool_started = nanocode_platform::now();
                         let outcome = if let Some(unparsed) = call
@@ -2382,6 +2471,7 @@ impl Inner {
                                 &call.name,
                                 &call.arguments,
                                 ctx,
+                                guard_turn_id,
                             );
                             let cancel_tool = cancel.wait();
                             match select(Box::pin(tool_fut), Box::pin(cancel_tool)).await {
@@ -2445,6 +2535,7 @@ impl Inner {
                             "tool": call.name,
                             "status": if is_error { "failed" } else { "completed" },
                             "duration_ns": tool_duration_ns,
+                            "result": pi_result_text(&result_content),
                         }),
                     );
 
@@ -2669,6 +2760,24 @@ fn spawned(turn: BackendTurn) -> BackendTurn {
     }
 }
 
+impl Driver {
+    fn compact_configured(&self, instructions: Option<String>) -> BackendFuture<Result<()>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            let (events, _) = AgentEventPublisher::channel(inner.config.session_id.clone());
+            let mut msgs = (*inner.messages.get()).clone();
+            inner
+                .compact_messages(&mut msgs, &events, instructions.as_deref())
+                .await?;
+            inner.messages.set(msgs.clone());
+            inner.last_input_tokens.store(0, Ordering::Release);
+            inner.last_est_tokens.store(0, Ordering::Release);
+            inner.commit_compaction("", None, &msgs).await;
+            inner.persist_checkpoint().await
+        })
+    }
+}
+
 impl LifecycleBackend for Driver {
     fn harness_family(&self) -> HarnessFamily {
         HarnessFamily::new(FAMILY)
@@ -2840,17 +2949,20 @@ impl LifecycleBackend for Driver {
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
+        self.compact_configured(None)
+    }
+
+    fn compact_with(&self, instructions: String) -> BackendFuture<Result<()>> {
+        self.compact_configured(Some(instructions))
+    }
+
+    fn generate_title_with_model(
+        &self,
+        content: String,
+        model: ModelSelection,
+    ) -> BackendFuture<Result<Option<String>>> {
         let inner = Arc::clone(&self.inner);
-        Box::pin(async move {
-            let (events, _) = AgentEventPublisher::channel(inner.config.session_id.clone());
-            let mut msgs = (*inner.messages.get()).clone();
-            inner.compact_messages(&mut msgs, &events).await?;
-            inner.messages.set(msgs.clone());
-            inner.last_input_tokens.store(0, Ordering::Release);
-            inner.last_est_tokens.store(0, Ordering::Release);
-            inner.commit_compaction("", None, &msgs).await;
-            inner.persist_checkpoint().await
-        })
+        Box::pin(async move { inner.generate_title(content, model).await })
     }
 
     fn side_question(&self, _question: String) -> BackendFuture<Result<SideAnswer>> {

@@ -122,6 +122,9 @@ pub enum ToolOutputContent {
 
     InputFile {
         file_data: String,
+
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
     },
 
     EncryptedContent {
@@ -397,6 +400,11 @@ impl<'de> Deserialize<'de> for ToolOutputContent {
             object.remove("type");
 
             let detail = object.remove("detail");
+            if object.contains_key("image_url")
+                && object.get("encoded_bytes").is_some_and(Value::is_u64)
+            {
+                object.remove("encoded_bytes");
+            }
             let reference: crate::responses::ImageReference =
                 serde_json::from_value(serde_json::Value::Object(object))
                     .map_err(serde::de::Error::custom)?;
@@ -430,6 +438,7 @@ impl ToolOutputContent {
             }),
             "input_file" => Ok(Self::InputFile {
                 file_data: fields.take("file_data")?,
+                filename: fields.optional("filename")?,
             }),
             "encrypted_content" => Ok(Self::EncryptedContent {
                 encrypted_content: fields.take("encrypted_content")?,

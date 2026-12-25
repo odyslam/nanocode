@@ -1297,18 +1297,24 @@ impl Inner {
         owner.discard_unused().await.map_err(agent_error)
     }
 
-    pub(crate) async fn queue_compaction(self: &Arc<Self>) -> Result<()> {
+    pub(crate) async fn queue_compaction(
+        self: &Arc<Self>,
+        instructions: Option<String>,
+    ) -> Result<()> {
         let (sender, receiver) = nanocode_sync::oneshot::channel();
         let inner = Arc::clone(self);
-        let job: crate::driver::Job =
-            Box::new(move || Box::pin(async move { drop(sender.send(inner.compaction().await)) }));
+        let job: crate::driver::Job = Box::new(move || {
+            Box::pin(async move {
+                drop(sender.send(inner.compaction(instructions.as_deref()).await));
+            })
+        });
         if self.jobs.send(job).is_err() {
             return Err(stopped());
         }
         receiver.await.unwrap_or(Err(NanocodeError::TurnStopped))
     }
 
-    async fn compaction(&self) -> Result<()> {
+    async fn compaction(&self, instructions: Option<&str>) -> Result<()> {
         if self.life() != OPEN {
             return Err(stopped());
         }
@@ -1319,17 +1325,18 @@ impl Inner {
         let events = self.config.events.clone();
         let Some(owner) = &self.config.durable else {
             self.compaction_origin(None)
-                .scope(self.compact(&mut state, &events))
+                .scope(self.compact(&mut state, &events, instructions))
                 .await?;
             self.save(&state);
             self.settled.set(state);
             return Ok(());
         };
+        let mut input = json!({"provider": crate::harness::FAMILY, "kind": "compact"});
+        if let Some(instructions) = instructions {
+            input["instructions"] = json!(instructions);
+        }
         let (id, admission) = owner
-            .admit_automatic_typed::<_, Value, Value>(
-                candidate_id("compact"),
-                &json!({"provider": crate::harness::FAMILY, "kind": "compact"}),
-            )
+            .admit_automatic_typed::<_, Value, Value>(candidate_id("compact"), &input)
             .await
             .map_err(agent_error)?
             .into_parts();
@@ -1347,7 +1354,7 @@ impl Inner {
         }
         let result = self
             .compaction_origin(Some(Arc::from(id.as_str())))
-            .scope(self.compact(&mut state, &events))
+            .scope(self.compact(&mut state, &events, instructions))
             .await;
         if result.is_ok()
             && let Err(error) = self.fact_compacted(&id, &state, false).await

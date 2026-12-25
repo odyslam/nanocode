@@ -183,6 +183,194 @@ struct AssistantStreamItem {
     phase: Option<MessagePhase>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReasoningPartKind {
+    Summary,
+    Content,
+}
+
+impl ReasoningPartKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Content => "content",
+        }
+    }
+}
+
+struct CachedReasoningPart {
+    kind: ReasoningPartKind,
+    index: i64,
+    item_id: String,
+}
+
+struct ReasoningStreamItem {
+    output_index: Option<u32>,
+    item_id: ResponseItemId,
+    synthetic: bool,
+    summary_index: i64,
+    cached: Option<CachedReasoningPart>,
+}
+
+impl ReasoningStreamItem {
+    const fn new(output_index: Option<u32>, item_id: ResponseItemId, synthetic: bool) -> Self {
+        Self {
+            output_index,
+            item_id,
+            synthetic,
+            summary_index: 0,
+            cached: None,
+        }
+    }
+
+    fn adopt_id(&mut self, item_id: Option<&str>) {
+        if self.synthetic
+            && self.cached.is_none()
+            && let Some(raw) = item_id
+            && !raw.is_empty()
+        {
+            self.item_id = ResponseItemId::from(raw);
+            self.synthetic = false;
+        }
+    }
+
+    fn delta_item_id(&mut self, kind: ReasoningPartKind, part_index: Option<i64>) -> &str {
+        let index = match (kind, part_index) {
+            (ReasoningPartKind::Summary, Some(index)) => {
+                self.summary_index = index;
+                index
+            }
+            (ReasoningPartKind::Summary, None) => self.summary_index,
+            (ReasoningPartKind::Content, index) => index.unwrap_or(0),
+        };
+        let stale = self
+            .cached
+            .as_ref()
+            .is_none_or(|cached| cached.kind != kind || cached.index != index);
+        if stale {
+            let item_id = format!("{}:{}:{index}", self.item_id.as_str(), kind.as_str());
+            self.cached = Some(CachedReasoningPart {
+                kind,
+                index,
+                item_id,
+            });
+        }
+        self.cached
+            .as_ref()
+            .map_or(self.item_id.as_str(), |cached| cached.item_id.as_str())
+    }
+}
+
+struct ReasoningStreamTracker {
+    namespace: nanocode_platform::Uuid,
+    items: Vec<ReasoningStreamItem>,
+    active: Option<usize>,
+}
+
+impl ReasoningStreamTracker {
+    const fn new(namespace: nanocode_platform::Uuid) -> Self {
+        Self {
+            namespace,
+            items: Vec::new(),
+            active: None,
+        }
+    }
+
+    fn synthetic_id(&self, slot: u32) -> ResponseItemId {
+        let mut seed = [0u8; 6];
+        seed[..2].copy_from_slice(b"rs");
+        seed[2..].copy_from_slice(&slot.to_be_bytes());
+        ResponseItemId::with_suffix("rs", nanocode_platform::Uuid::new_v5(&self.namespace, &seed))
+    }
+
+    fn entry(
+        &mut self,
+        output_index: Option<u32>,
+        item_id: Option<&str>,
+    ) -> &mut ReasoningStreamItem {
+        let raw_id = item_id.filter(|id| !id.is_empty());
+        let found = output_index
+            .and_then(|index| {
+                self.items
+                    .iter()
+                    .position(|item| item.output_index == Some(index))
+            })
+            .or_else(|| {
+                raw_id.and_then(|id| {
+                    self.items
+                        .iter()
+                        .position(|item| !item.synthetic && item.item_id.as_str() == id)
+                })
+            })
+            .or_else(|| {
+                (output_index.is_none() && raw_id.is_none())
+                    .then_some(self.active)
+                    .flatten()
+            });
+        let position = if let Some(position) = found {
+            if let Some(index) = output_index
+                && self.items[position].output_index.is_none()
+            {
+                self.items[position].output_index = Some(index);
+            }
+            self.items[position].adopt_id(raw_id);
+            position
+        } else {
+            let slot = output_index
+                .unwrap_or_else(|| u32::try_from(self.items.len()).unwrap_or(u32::MAX));
+            let (resolved_id, synthetic) = match raw_id {
+                Some(id) => (ResponseItemId::from(id), false),
+                None => (self.synthetic_id(slot), true),
+            };
+            self.items
+                .push(ReasoningStreamItem::new(output_index, resolved_id, synthetic));
+            self.items.len() - 1
+        };
+        assert!(position < self.items.len());
+        self.active = Some(position);
+        &mut self.items[position]
+    }
+
+    fn register_item(&mut self, output_index: Option<u32>, item_id: Option<&ResponseItemId>) {
+        let _ = self.entry(output_index, item_id.map(ResponseItemId::as_str));
+    }
+
+    fn add_summary_part(
+        &mut self,
+        output_index: Option<u32>,
+        item_id: Option<&str>,
+        summary_index: i64,
+    ) {
+        let item = self.entry(output_index, item_id);
+        item.summary_index = summary_index;
+    }
+
+    fn delta_item_id(
+        &mut self,
+        output_index: Option<u32>,
+        item_id: Option<&str>,
+        kind: ReasoningPartKind,
+        part_index: Option<i64>,
+    ) -> &str {
+        self.entry(output_index, item_id)
+            .delta_item_id(kind, part_index)
+    }
+
+    fn finish_item(&mut self, output_index: Option<u32>, item_id: Option<&ResponseItemId>) {
+        let raw_id = item_id.map(ResponseItemId::as_str);
+        let matched = self.active.is_some_and(|position| {
+            self.items.get(position).is_some_and(|item| {
+                output_index.is_some_and(|index| item.output_index == Some(index))
+                    || raw_id.is_some_and(|id| !item.synthetic && item.item_id.as_str() == id)
+                    || (output_index.is_none() && raw_id.is_none())
+            })
+        });
+        if matched {
+            self.active = None;
+        }
+    }
+}
+
 struct DoneMessage {
     index: u32,
     item_id: Option<ResponseItemId>,
@@ -466,7 +654,16 @@ enum StreamEvent<'a> {
         delta: Cow<'a, str>,
     },
     ReasoningDelta {
+        output_index: Option<u32>,
+        item_id: Option<Cow<'a, str>>,
+        kind: ReasoningPartKind,
+        part_index: Option<i64>,
         delta: Cow<'a, str>,
+    },
+    ReasoningSummaryPartAdded {
+        output_index: Option<u32>,
+        item_id: Option<Cow<'a, str>>,
+        summary_index: i64,
     },
     ToolInputDelta {
         output_index: Option<u32>,
@@ -564,32 +761,65 @@ fn decode_wire_event(raw: &str, responses: bool) -> Result<DecodedEvent<'_>, ser
         }
         "response.reasoning_summary_text.delta" => {
             let delta = required_text(event.delta, "delta")?;
-            let summary_index = optional(event.summary_index)?.unwrap_or(0);
+            let summary_index = optional::<Option<i64>>(event.summary_index)?.flatten();
             let response = responses.then(|| ResponseEvent::ReasoningSummaryDelta {
                 delta: delta.clone().into_owned(),
-                summary_index,
+                summary_index: summary_index.unwrap_or(0),
             });
-            (StreamEvent::ReasoningDelta { delta }, response)
+            (
+                StreamEvent::ReasoningDelta {
+                    output_index: optional::<Option<u32>>(event.output_index)?.flatten(),
+                    item_id: optional::<Option<Text<'_>>>(event.item_id)?
+                        .flatten()
+                        .map(|item| item.0),
+                    kind: ReasoningPartKind::Summary,
+                    part_index: summary_index,
+                    delta,
+                },
+                response,
+            )
         }
         "response.reasoning_summary.delta" => {
             let delta = required_text(event.delta, "delta")?;
-            let summary_index = optional(event.summary_index)?;
+            let summary_index = optional::<Option<i64>>(event.summary_index)?.flatten();
             let response = summary_index.filter(|_| responses).map(|summary_index| {
                 ResponseEvent::ReasoningSummaryDelta {
                     delta: delta.clone().into_owned(),
                     summary_index,
                 }
             });
-            (StreamEvent::ReasoningDelta { delta }, response)
+            (
+                StreamEvent::ReasoningDelta {
+                    output_index: optional::<Option<u32>>(event.output_index)?.flatten(),
+                    item_id: optional::<Option<Text<'_>>>(event.item_id)?
+                        .flatten()
+                        .map(|item| item.0),
+                    kind: ReasoningPartKind::Summary,
+                    part_index: summary_index,
+                    delta,
+                },
+                response,
+            )
         }
         "response.reasoning_text.delta" => {
             let delta = required_text(event.delta, "delta")?;
-            let content_index = optional(event.content_index)?.unwrap_or(0);
+            let content_index = optional::<Option<i64>>(event.content_index)?.flatten();
             let response = responses.then(|| ResponseEvent::ReasoningContentDelta {
                 delta: delta.clone().into_owned(),
-                content_index,
+                content_index: content_index.unwrap_or(0),
             });
-            (StreamEvent::ReasoningDelta { delta }, response)
+            (
+                StreamEvent::ReasoningDelta {
+                    output_index: optional::<Option<u32>>(event.output_index)?.flatten(),
+                    item_id: optional::<Option<Text<'_>>>(event.item_id)?
+                        .flatten()
+                        .map(|item| item.0),
+                    kind: ReasoningPartKind::Content,
+                    part_index: content_index,
+                    delta,
+                },
+                response,
+            )
         }
         "response.output_item.added" => {
             let item = required::<ResponseItem>(event.item, "item")?;
@@ -686,10 +916,21 @@ fn decode_wire_event(raw: &str, responses: bool) -> Result<DecodedEvent<'_>, ser
             (StreamEvent::Other, response)
         }
         "response.reasoning_summary_part.added" => {
-            let summary_index = optional(event.summary_index)?.unwrap_or(0);
+            let summary_index = optional::<Option<i64>>(event.summary_index)?
+                .flatten()
+                .unwrap_or(0);
             let response =
                 responses.then_some(ResponseEvent::ReasoningSummaryPartAdded { summary_index });
-            (StreamEvent::Other, response)
+            (
+                StreamEvent::ReasoningSummaryPartAdded {
+                    output_index: optional::<Option<u32>>(event.output_index)?.flatten(),
+                    item_id: optional::<Option<Text<'_>>>(event.item_id)?
+                        .flatten()
+                        .map(|item| item.0),
+                    summary_index,
+                },
+                response,
+            )
         }
         "response.created" => (
             StreamEvent::Other,
@@ -884,6 +1125,7 @@ where
     let mut done_texts = HashMap::<u32, String>::new();
     let mut done_message = None::<DoneMessage>;
     let item_namespace = nanocode_platform::uuid_v4();
+    let mut reasoning_items = ReasoningStreamTracker::new(item_namespace);
     let mut timing = StreamTiming::new(started_at, model_started_at);
     let context = EventContext {
         transport,
@@ -968,6 +1210,10 @@ where
                 output_index,
                 mut item,
             } => {
+                if let ResponseItem::Reasoning { id, .. } = &item {
+                    reasoning_items.register_item(output_index, id.as_ref());
+                    continue;
+                }
                 let Some(output_index) = output_index else {
                     continue;
                 };
@@ -1037,14 +1283,43 @@ where
                     published,
                 )?;
             }
-            StreamEvent::ReasoningDelta { delta } => {
+            StreamEvent::ReasoningSummaryPartAdded {
+                output_index,
+                item_id,
+                summary_index,
+            } => {
+                if !crate::sim::mutated(crate::sim::Mutation::ReasoningSummaryPartIdDropped) {
+                    reasoning_items.add_summary_part(
+                        output_index,
+                        item_id.as_deref(),
+                        summary_index,
+                    );
+                }
+            }
+            StreamEvent::ReasoningDelta {
+                output_index,
+                item_id,
+                kind,
+                part_index,
+                delta,
+            } => {
+                let part_id =
+                    (!crate::sim::mutated(crate::sim::Mutation::ReasoningSummaryPartIdDropped))
+                        .then(|| {
+                            reasoning_items.delta_item_id(
+                                output_index,
+                                item_id.as_deref(),
+                                kind,
+                                part_index,
+                            )
+                        });
                 emit_display_delta(
                     events,
                     &mut timing,
                     AgentEventKind::ReasoningSummaryDelta,
                     TextDeltaRef {
                         model_call_index: call_index,
-                        item_id: None,
+                        item_id: part_id.map(Cow::Borrowed),
                         call_id: None,
                         tool: None,
                         phase: None,
@@ -1111,6 +1386,9 @@ where
                 output_index,
                 mut item,
             } => {
+                if let ResponseItem::Reasoning { id, .. } = &item {
+                    reasoning_items.finish_item(output_index, id.as_ref());
+                }
                 let index = output_index.unwrap_or(done_items.len() as u32);
                 normalize_stream_item(&mut item, index, &item_namespace, &mut assistant_items);
                 done_texts.remove(&index);
@@ -1545,7 +1823,8 @@ fn last_output_text(items: &[ResponseItem]) -> &str {
                 ContentItem::InputText { .. }
                 | ContentItem::InputImage { .. }
                 | ContentItem::InputImageFile { .. }
-                | ContentItem::InputAudio { .. } => None,
+                | ContentItem::InputAudio { .. }
+                | ContentItem::InputFile { .. } => None,
             })
         })
         .unwrap_or_default()
@@ -1591,7 +1870,8 @@ fn output_text(content: &[ContentItem]) -> Cow<'_, str> {
         ContentItem::InputText { .. }
         | ContentItem::InputImage { .. }
         | ContentItem::InputImageFile { .. }
-        | ContentItem::InputAudio { .. } => None,
+        | ContentItem::InputAudio { .. }
+        | ContentItem::InputFile { .. } => None,
     });
     let Some(first) = parts.next() else {
         return Cow::Borrowed("");

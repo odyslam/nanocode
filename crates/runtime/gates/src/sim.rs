@@ -50,6 +50,7 @@ pub enum Mutation {
     TurnStartPast,
     CloseByPrompt,
     TurnIndexStale,
+    TurnOutputSkipped,
     SnapshotHeadMisread,
     StaleClaimed,
     SteerOpenUnread,
@@ -62,10 +63,18 @@ pub enum Mutation {
     CellPrefixRewritten,
     ReplyWhenOpen,
     CompactionContextNoticeDropped,
+    PreloadedToolsUnbound,
+    HistoryPendingSteersShown,
+    CancelLeavesExecuting,
+    FamilyResolvePinsBound,
+    FamilyDescribedBypassesReplace,
+    FamilyResolveRereadsLive,
+    FamilyResolveLocksBeforeOpen,
+    FamilyBindMutatesInsideCas,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 55] = [
+    pub const ALL: [Self; 64] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -109,6 +118,7 @@ impl Mutation {
         Self::TurnStartPast,
         Self::CloseByPrompt,
         Self::TurnIndexStale,
+        Self::TurnOutputSkipped,
         Self::SnapshotHeadMisread,
         Self::StaleClaimed,
         Self::SteerOpenUnread,
@@ -121,6 +131,14 @@ impl Mutation {
         Self::CellPrefixRewritten,
         Self::ReplyWhenOpen,
         Self::CompactionContextNoticeDropped,
+        Self::PreloadedToolsUnbound,
+        Self::HistoryPendingSteersShown,
+        Self::CancelLeavesExecuting,
+        Self::FamilyResolvePinsBound,
+        Self::FamilyDescribedBypassesReplace,
+        Self::FamilyResolveRereadsLive,
+        Self::FamilyResolveLocksBeforeOpen,
+        Self::FamilyBindMutatesInsideCas,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -168,6 +186,7 @@ impl Mutation {
             Self::TurnStartPast => "gates_turn_start_past",
             Self::CloseByPrompt => "gates_close_by_prompt",
             Self::TurnIndexStale => "gates_turn_index_stale",
+            Self::TurnOutputSkipped => "gates_turn_output_skipped",
             Self::SnapshotHeadMisread => "gates_snapshot_head_misread",
             Self::StaleClaimed => "gates_stale_claimed",
             Self::SteerOpenUnread => "gates_steer_open_unread",
@@ -180,14 +199,34 @@ impl Mutation {
             Self::CellSlotsReadEach => "gates_cell_slots_read_each",
             Self::ReplyWhenOpen => "gates_reply_when_open",
             Self::CompactionContextNoticeDropped => "gates_compaction_context_notice_dropped",
+            Self::PreloadedToolsUnbound => "gates_preloaded_tools_unbound",
+            Self::HistoryPendingSteersShown => "gates_history_pending_steers_shown",
+            Self::CancelLeavesExecuting => "gates_cancel_leaves_executing",
+            Self::FamilyResolvePinsBound => "gates_family_resolve_pins_bound",
+            Self::FamilyDescribedBypassesReplace => "gates_family_described_bypasses_replace",
+            Self::FamilyResolveRereadsLive => "gates_family_resolve_rereads_live",
+            Self::FamilyResolveLocksBeforeOpen => "gates_family_resolve_locks_before_open",
+            Self::FamilyBindMutatesInsideCas => "gates_family_bind_mutates_inside_cas",
         }
     }
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+static CONTEND_LOG_UPDATE: AtomicBool = AtomicBool::new(false);
 
 pub fn mutate(mutation: Mutation) {
     MUTATION.store(mutation as u8, Ordering::SeqCst);
+    if mutation == Mutation::None {
+        CONTEND_LOG_UPDATE.store(false, Ordering::SeqCst);
+    }
+}
+
+pub fn contend_log_update_once() {
+    CONTEND_LOG_UPDATE.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn take_log_contention() -> bool {
+    CONTEND_LOG_UPDATE.swap(false, Ordering::AcqRel)
 }
 
 pub fn mutated(mutation: Mutation) -> bool {

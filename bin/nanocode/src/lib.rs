@@ -1,5 +1,6 @@
 #![cfg(not(target_family = "wasm"))]
 
+mod acp;
 mod actions;
 mod app;
 #[cfg(target_os = "linux")]
@@ -24,6 +25,7 @@ mod login;
 mod mcp_config;
 mod models;
 mod naming;
+mod nvim;
 mod opencode_console;
 mod opencode_go;
 mod openrouter;
@@ -41,9 +43,11 @@ mod split;
 mod stream;
 mod telemetry;
 mod tempo;
+mod turn_spans;
 mod update;
 mod vertex_claude;
 mod view;
+mod wallet;
 
 use std::{
     io::{IsTerminal, Write},
@@ -89,17 +93,19 @@ const TELEMETRY_SHUTDOWN: std::time::Duration = std::time::Duration::from_millis
 
 fn session_gateway(cli: &Cli) -> Option<GatewayArgs> {
     match &cli.command {
-        None | Some(Command::Models | Command::Resume { .. } | Command::Default { .. }) => {
+        None | Some(Command::Models { .. } | Command::Resume { .. } | Command::Default { .. }) => {
             Some(cli.session.gateway.clone())
         }
-        Some(Command::Exec(args)) => Some(args.clone().or(cli.session.clone()).gateway),
+        Some(Command::Acp(args) | Command::Exec(args)) => {
+            Some(args.clone().or(cli.session.clone()).gateway)
+        }
         _ => None,
     }
 }
 
 fn cli_home(cli: &Cli) -> Result<PathBuf> {
     let explicit_home = match &cli.command {
-        Some(Command::Exec(args)) => args.home.as_deref(),
+        Some(Command::Acp(args) | Command::Exec(args)) => args.home.as_deref(),
         Some(Command::Sessions(args)) => args.home.as_deref(),
         Some(Command::Log(LogArgs {
             command: LogCommand::Dump(args),
@@ -137,11 +143,12 @@ fn telemetry(
     let interactive = !matches!(
         cli.command,
         Some(
-            Command::Exec(_)
+            Command::Acp(_)
+                | Command::Exec(_)
                 | Command::Hand(_)
                 | Command::Sessions(_)
                 | Command::Log(_)
-                | Command::Models
+                | Command::Models { .. }
                 | Command::Default { .. }
         )
     ) && !is_cua(cli);
@@ -334,7 +341,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         Some(gateway) => match tempo::apply(
             clients,
             &gateway,
-            matches!(cli.command, Some(Command::Exec(_))),
+            matches!(cli.command, Some(Command::Exec(_) | Command::Acp(_))),
         ) {
             Ok(applied) => applied,
             Err(error) => {
@@ -446,6 +453,9 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
                 return on_worker(exec(Box::new(args.or(cli.session)), clients)).await;
             }
             _ if EXEC => Err("this executable runs only nanocode exec".into()),
+            Some(Command::Acp(args)) => {
+                return on_worker(acp::acp(Box::new(args.or(cli.session)), clients)).await;
+            }
             Some(Command::Hand(args)) => hand(args).await,
             #[cfg(unix)]
             Some(Command::Cua(args)) => cua::cua(args).await,
@@ -462,7 +472,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
                 on_worker(list_sessions(args)).await
             }
             Some(Command::Log(args)) => on_worker(run_log(args, cli.session.home)).await,
-            Some(Command::Models) => print_models(&clients).await,
+            Some(Command::Models { all }) => print_models(&clients, all).await,
             Some(Command::Default { words }) => match host::home_dir(cli.session.home.as_deref()) {
                 Ok(home) => defaults::command(words, clients, home).await,
                 Err(error) => Err(error),
@@ -971,12 +981,13 @@ fn unless_closed(printed: std::io::Result<()>) -> std::io::Result<()> {
     }
 }
 
-async fn print_models(clients: &ModelClients) -> Result<()> {
-    if let Some(tempo) = clients.tempo_models() {
-        tempo.load().await;
-    }
+async fn print_models(clients: &ModelClients, all: bool) -> Result<()> {
     let listed = clients.listed().await;
-    let groups = models::catalog(clients);
+    let mut groups = models::catalog(clients);
+    if all && let Some(tempo) = clients.tempo_models() {
+        tempo.load().await;
+        groups.extend(models::tempo_catalog(tempo));
+    }
     let width = groups
         .iter()
         .flat_map(|group| &group.models)
@@ -1013,7 +1024,15 @@ async fn print_models(clients: &ModelClients) -> Result<()> {
         }
         Ok(())
     });
-    unless_closed(printed.and_then(|()| out.flush()))?;
+    unless_closed(printed.and_then(|()| {
+        if !all && clients.tempo_models().is_some() {
+            writeln!(
+                out,
+                "Run 'nanocode models --all' to include paid Tempo models."
+            )?;
+        }
+        out.flush()
+    }))?;
     listed
 }
 

@@ -4,6 +4,12 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReplaceOutcome {
+    Saved,
+    Conflict,
+}
+
 pub trait SubscriptionStorage: Send + Sync {
     fn read<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Vec<u8>, String>>;
     fn write<'a>(&'a self, path: &'a Path, bytes: Vec<u8>) -> BoxFuture<'a, Result<(), String>>;
@@ -15,10 +21,24 @@ pub trait SubscriptionStorage: Send + Sync {
     ) -> BoxFuture<'a, Result<bool, String>>;
 }
 
+#[cfg(not(target_family = "wasm"))]
+const REFRESH_LOCK_POLL_MS: u64 = 25;
+#[cfg(not(target_family = "wasm"))]
+const REFRESH_LOCK_ATTEMPTS_MAX: u32 = 1200;
+
+#[cfg(not(target_family = "wasm"))]
+pub(super) struct RefreshLock {
+    _file: std::fs::File,
+}
+
+#[cfg(target_family = "wasm")]
+pub(super) struct RefreshLock;
+
 #[derive(Clone)]
 pub struct SubscriptionStore {
     path: PathBuf,
     storage: Arc<dyn SubscriptionStorage>,
+    file_backed: bool,
 }
 
 impl fmt::Debug for SubscriptionStore {
@@ -34,12 +54,14 @@ impl SubscriptionStore {
         Self {
             path,
             storage: Arc::new(FileStorage),
+            file_backed: true,
         }
     }
 
     #[must_use]
     pub fn with_storage(mut self, storage: Arc<dyn SubscriptionStorage>) -> Self {
         self.storage = storage;
+        self.file_backed = false;
         self
     }
 
@@ -82,22 +104,26 @@ impl SubscriptionStore {
         &self,
         expected: &SubscriptionCredentials,
         credentials: &SubscriptionCredentials,
-    ) -> Result<(), String> {
+    ) -> Result<ReplaceOutcome, String> {
         credentials.validate()?;
         let bytes = serde_json::to_vec(credentials)
-            .map_err(|_| "could not encode Antigravity credentials")?;
+            .map_err(|error| format!("could not encode Antigravity credentials: {error}"))?;
         if self
             .storage
             .compare_and_swap(&self.path, expected.clone(), bytes)
             .await?
         {
-            Ok(())
+            Ok(ReplaceOutcome::Saved)
         } else {
-            Err(
-                "Antigravity credentials changed in another session; reload them or sign in again"
-                    .into(),
-            )
+            Ok(ReplaceOutcome::Conflict)
         }
+    }
+
+    pub(super) async fn lock_refresh(&self) -> Option<RefreshLock> {
+        if !self.file_backed {
+            return None;
+        }
+        acquire_refresh_lock(self.path.clone()).await
     }
 
     pub async fn load_auth(&self, sender: Arc<dyn Sender>) -> Result<SubscriptionAuth, String> {
@@ -215,6 +241,71 @@ where
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn open_refresh_lock_file(path: PathBuf) -> Option<std::fs::File> {
+    nanocode_platform::spawn_blocking(move || {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .ok()?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(parent).ok()?;
+        let mut lock_path = path.as_os_str().to_os_string();
+        lock_path.push(".refresh.lock");
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(nanocode_sys::libc::O_NOFOLLOW);
+        }
+        options.open(PathBuf::from(lock_path)).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn acquire_refresh_lock(path: PathBuf) -> Option<RefreshLock> {
+    let mut file = open_refresh_lock_file(path).await?;
+    for _ in 0..REFRESH_LOCK_ATTEMPTS_MAX {
+        let attempt = nanocode_platform::spawn_blocking(move || match file.try_lock() {
+            Ok(()) => Ok(Ok(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(Err(file)),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        })
+        .await
+        .ok()?;
+        match attempt {
+            Ok(Ok(locked)) => return Some(RefreshLock { _file: locked }),
+            Ok(Err(unlocked)) => {
+                file = unlocked;
+                nanocode_platform::sleep(std::time::Duration::from_millis(REFRESH_LOCK_POLL_MS))
+                    .await;
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+#[cfg(target_family = "wasm")]
+async fn acquire_refresh_lock(_path: PathBuf) -> Option<RefreshLock> {
+    None
 }
 
 #[cfg(target_family = "wasm")]

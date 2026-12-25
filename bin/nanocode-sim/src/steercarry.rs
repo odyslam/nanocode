@@ -108,6 +108,7 @@ pub enum CarryMutation {
     ClaudeFoldedDateRefreshed,
     CodexFactsStaleFoldKept,
     ClaudeMaxTokensKeepsThinking,
+    ClaudePromptImageUnbounded,
     AntigravityFactsResumeExecutes,
     AntigravityFactsTurnUnseeded,
     AntigravityFactsRedispatches,
@@ -123,10 +124,15 @@ pub enum CarryMutation {
     GatesCellsRedispatched,
     GatesCellSlotsReadEach,
     GatesSteerReadFromOperations,
+    GatesHistoryPendingSteersShown,
+    GatesTurnOutputSkipped,
+    GatesCancelLeavesExecuting,
+    ClaudeCancelLeavesToolUnsettled,
+    CodexCancelLeavesToolUnsettled,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 58] = [
+    const ALL: [Self; 64] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -170,6 +176,7 @@ impl CarryMutation {
         Self::ClaudeFoldedDateRefreshed,
         Self::CodexFactsStaleFoldKept,
         Self::ClaudeMaxTokensKeepsThinking,
+        Self::ClaudePromptImageUnbounded,
         Self::AntigravityFactsResumeExecutes,
         Self::AntigravityFactsTurnUnseeded,
         Self::AntigravityFactsRedispatches,
@@ -185,6 +192,11 @@ impl CarryMutation {
         Self::GatesCellsRedispatched,
         Self::GatesCellSlotsReadEach,
         Self::GatesSteerReadFromOperations,
+        Self::GatesHistoryPendingSteersShown,
+        Self::GatesTurnOutputSkipped,
+        Self::GatesCancelLeavesExecuting,
+        Self::ClaudeCancelLeavesToolUnsettled,
+        Self::CodexCancelLeavesToolUnsettled,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -238,6 +250,7 @@ impl CarryMutation {
             Self::ClaudeFoldedDateRefreshed => "claude_folded_date_refreshed",
             Self::CodexFactsStaleFoldKept => "codex_facts_stale_fold_kept",
             Self::ClaudeMaxTokensKeepsThinking => "claude_max_tokens_keeps_thinking",
+            Self::ClaudePromptImageUnbounded => "claude_prompt_image_unbounded",
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::AntigravityFactsTurnUnseeded => "antigravity_facts_turn_unseeded",
             Self::AntigravityFactsRedispatches => "antigravity_facts_redispatches",
@@ -253,6 +266,11 @@ impl CarryMutation {
             Self::GatesCellsRedispatched => "gates_cells_redispatched",
             Self::GatesCellSlotsReadEach => "gates_cell_slots_read_each",
             Self::GatesSteerReadFromOperations => "gates_steer_read_from_operations",
+            Self::GatesHistoryPendingSteersShown => "gates_history_pending_steers_shown",
+            Self::GatesTurnOutputSkipped => "gates_turn_output_skipped",
+            Self::GatesCancelLeavesExecuting => "gates_cancel_leaves_executing",
+            Self::ClaudeCancelLeavesToolUnsettled => "claude_cancel_leaves_tool_unsettled",
+            Self::CodexCancelLeavesToolUnsettled => "codex_cancel_leaves_tool_unsettled",
         }
     }
 
@@ -332,13 +350,20 @@ impl CarryMutation {
             | Self::GatesCellsRedispatched
             | Self::GatesCellSlotsReadEach
             | Self::GatesSteerReadFromOperations
-            | Self::ClaudeMaxTokensKeepsThinking => nanocode_durability::sim::Mutation::None,
+            | Self::GatesHistoryPendingSteersShown
+            | Self::GatesTurnOutputSkipped
+            | Self::GatesCancelLeavesExecuting
+            | Self::ClaudeCancelLeavesToolUnsettled
+            | Self::CodexCancelLeavesToolUnsettled
+            | Self::ClaudeMaxTokensKeepsThinking
+            | Self::ClaudePromptImageUnbounded => nanocode_durability::sim::Mutation::None,
         }
     }
 
     const fn gates(self) -> nanocode_gates::sim::Mutation {
         match self {
             Self::GatesSeenIgnored => nanocode_gates::sim::Mutation::SeenIgnored,
+            Self::GatesTurnOutputSkipped => nanocode_gates::sim::Mutation::TurnOutputSkipped,
             Self::GatesRebuildUnbased => nanocode_gates::sim::Mutation::RebuildUnbased,
             Self::GatesCompactionBuffered => nanocode_gates::sim::Mutation::CompactionBuffered,
             Self::GatesNativeResultDropped => nanocode_gates::sim::Mutation::NativeResultDropped,
@@ -351,6 +376,12 @@ impl CarryMutation {
             Self::GatesCellSlotsReadEach => nanocode_gates::sim::Mutation::CellSlotsReadEach,
             Self::GatesSteerReadFromOperations => {
                 nanocode_gates::sim::Mutation::SteerReadFromOperations
+            }
+            Self::GatesHistoryPendingSteersShown => {
+                nanocode_gates::sim::Mutation::HistoryPendingSteersShown
+            }
+            Self::GatesCancelLeavesExecuting => {
+                nanocode_gates::sim::Mutation::CancelLeavesExecuting
             }
             _ => nanocode_gates::sim::Mutation::None,
         }
@@ -400,6 +431,12 @@ impl CarryMutation {
             Self::ClaudeFoldedDateRefreshed => nanocode::claude::sim::Mutation::FoldedDateRefreshed,
             Self::ClaudeMaxTokensKeepsThinking => {
                 nanocode::claude::sim::Mutation::MaxTokensKeepsThinking
+            }
+            Self::ClaudeCancelLeavesToolUnsettled => {
+                nanocode::claude::sim::Mutation::CancelLeavesToolUnsettled
+            }
+            Self::ClaudePromptImageUnbounded => {
+                nanocode::claude::sim::Mutation::PromptImageUnbounded
             }
             _ => nanocode::claude::sim::Mutation::None,
         }
@@ -459,6 +496,9 @@ impl CarryMutation {
             }
             Self::CodexFactsStaleFoldKept => {
                 nanocode_backend_codex::sim::Mutation::FactsStaleFoldKept
+            }
+            Self::CodexCancelLeavesToolUnsettled => {
+                nanocode_backend_codex::sim::Mutation::CancelLeavesToolUnsettled
             }
             _ => nanocode_backend_codex::sim::Mutation::None,
         }
@@ -1269,7 +1309,13 @@ async fn carry_turn(
         | CarryMutation::GatesCellsRedispatched
         | CarryMutation::GatesCellSlotsReadEach
         | CarryMutation::GatesSteerReadFromOperations
-        | CarryMutation::ClaudeMaxTokensKeepsThinking => {
+        | CarryMutation::GatesHistoryPendingSteersShown
+        | CarryMutation::GatesTurnOutputSkipped
+        | CarryMutation::GatesCancelLeavesExecuting
+        | CarryMutation::ClaudeCancelLeavesToolUnsettled
+        | CarryMutation::CodexCancelLeavesToolUnsettled
+        | CarryMutation::ClaudeMaxTokensKeepsThinking
+        | CarryMutation::ClaudePromptImageUnbounded => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
         CarryMutation::IgnoresEarlierRead | CarryMutation::IgnoresPrunedReceipts => {
@@ -2279,6 +2325,17 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
         Err(error) => wrong.push(error),
     }
     stats.cases += 1;
+    nanocode::claude::sim::mutate(mutation.claude());
+    let promptimage = crate::promptimage::check(seed);
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+    match promptimage {
+        Ok(calls) => {
+            stats.model_calls += calls;
+            digest = fnv(digest, format!("prompt_image {calls}").as_bytes());
+        }
+        Err(error) => wrong.push(error),
+    }
+    stats.cases += 1;
     if mutation == CarryMutation::ClaudeFoldedDateRefreshed {
         nanocode::claude::sim::mutate(mutation.claude());
     }
@@ -2302,6 +2359,21 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
     stats.cases += 1;
     match crate::gatecells::check(seed) {
         Ok(turns) => digest = fnv(digest, format!("gate_cells {turns}").as_bytes()),
+        Err(error) => wrong.push(error),
+    }
+    stats.cases += 1;
+    nanocode::claude::sim::mutate(mutation.claude());
+    nanocode_backend_codex::sim::mutate(mutation.codex());
+    nanocode_gates::sim::mutate(mutation.gates());
+    let gatecancel = crate::gatecancel::check(seed);
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+    nanocode_backend_codex::sim::mutate(nanocode_backend_codex::sim::Mutation::None);
+    nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
+    match gatecancel {
+        Ok(calls) => {
+            stats.model_calls += calls;
+            digest = fnv(digest, format!("gate_cancel {calls}").as_bytes());
+        }
         Err(error) => wrong.push(error),
     }
     Outcome {

@@ -1,7 +1,7 @@
 use crate::fold::PiDecision;
 use crate::types::{PiContent, PiModelResponse};
 use nanocode_gatelog::{Block, Status};
-use nanocode_gates::{Decided, Extract, Extracted, Intended, Summarized};
+use nanocode_gates::{Decided, Extract, Extracted, Intended, Summarized, Used};
 use serde_json::value::RawValue;
 
 pub struct PiExtract {
@@ -66,14 +66,22 @@ impl Extract for PiExtract {
                 name,
                 arguments,
             } = item
-                && let Some(tool) = self.tool_index(name)
             {
-                let input = serde_json::to_vec(arguments).map_err(|error| error.to_string())?;
-                blocks.push(Block::ToolUse {
-                    id: id.clone(),
-                    tool: u64::from(tool),
-                    input,
-                });
+                match self.tool_index(name) {
+                    Some(tool) => {
+                        let input =
+                            serde_json::to_vec(arguments).map_err(|error| error.to_string())?;
+                        blocks.push(Block::ToolUse {
+                            id: id.clone(),
+                            tool: u64::from(tool),
+                            input,
+                        });
+                    }
+                    None => {
+                        let bytes = serde_json::to_vec(item).map_err(|error| error.to_string())?;
+                        blocks.push(Block::Native(bytes));
+                    }
+                }
             }
         }
         Ok(Extracted {
@@ -101,8 +109,44 @@ impl Extract for PiExtract {
         })
     }
 
+    fn native(&self, blocks: &[Block], block: usize) -> Option<Used> {
+        let Block::Native(bytes) = blocks.get(block)? else {
+            return None;
+        };
+        let index = u32::try_from(block.checked_sub(1)?).ok()?;
+        let PiContent::ToolCall { id, name, .. } = serde_json::from_slice(bytes).ok()? else {
+            return None;
+        };
+        Some(Used {
+            id,
+            tool: name,
+            block: index,
+        })
+    }
+
     fn tools(&self) -> Option<&[String]> {
         Some(&self.tools)
+    }
+
+    fn unlisted(&self, id: &str, tool: &str, input: &[u8]) -> Result<Block, String> {
+        let arguments: serde_json::Value =
+            serde_json::from_slice(input).map_err(|error| error.to_string())?;
+        let bytes = serde_json::to_vec(&PiContent::ToolCall {
+            id: id.to_owned(),
+            name: tool.to_owned(),
+            arguments,
+        })
+        .map_err(|error| error.to_string())?;
+        Ok(Block::Native(bytes))
+    }
+
+    fn unlisted_arguments(&self, native: &[u8]) -> Result<Vec<u8>, String> {
+        let PiContent::ToolCall { arguments, .. } = serde_json::from_slice(native)
+            .map_err(|error| format!("a pi tool call does not decode: {error}"))?
+        else {
+            return Err("a pi unlisted tool use is not a tool call".to_owned());
+        };
+        serde_json::to_vec(&arguments).map_err(|error| error.to_string())
     }
 
     fn result(&self, output: &RawValue) -> Result<(Status, Vec<u8>), String> {

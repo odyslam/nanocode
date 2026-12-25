@@ -112,20 +112,23 @@ pub(super) fn run_rounds<'a>(
         let mut consecutive_pause_turns: u32 = 0;
         let mut consecutive_empty_pause_turns: u32 = 0;
         for index in cursor.index..u32::MAX {
-            let invocation = nanocode_agent_core::loop_guard::GuardInvocation {
-                session_id: state.session_id.clone(),
-                root_session_id: state.lineage.root_session_id.clone(),
-                turn_id: cursor
-                    .operation
-                    .clone()
-                    .unwrap_or_else(|| cursor.lifecycle_turn_id.clone()),
-                event: nanocode_agent_core::loop_guard::GuardEvent::Resume,
-            };
-            nanocode_sync::select! {
-                _ = cancel.cancelled() => return Err(cancel.interruption(false)),
-                decision = nanocode_agent_core::loop_guard::check(state.loop_guard.as_deref(), &invocation) => decision?.admitted()?,
-            };
+            if let Some(guard) = state.loop_guard.as_deref() {
+                let invocation = nanocode_agent_core::loop_guard::GuardInvocation {
+                    session_id: state.session_id.clone(),
+                    root_session_id: state.lineage.root_session_id.clone(),
+                    turn_id: cursor
+                        .operation
+                        .clone()
+                        .unwrap_or_else(|| cursor.lifecycle_turn_id.clone()),
+                    event: nanocode_agent_core::loop_guard::GuardEvent::Resume,
+                };
+                nanocode_sync::select! {
+                    _ = cancel.cancelled() => return Err(cancel.interruption(false)),
+                    decision = nanocode_agent_core::loop_guard::check(Some(guard), &invocation) => decision?.admitted()?,
+                };
+            }
             let replaying_boundary = cursor.recovered_code_index == Some(index);
+            let unsent_from = pending.len();
             if state
                 .consume_steering(request, &mut cursor, &mut pending, replaying_boundary)
                 .await?
@@ -151,6 +154,11 @@ pub(super) fn run_rounds<'a>(
                 && !conversation.messages.is_empty()
                 && conversation.active_context_tokens >= cursor.threshold
             {
+                let steered = if crate::sim::mutated(crate::sim::Mutation::CompactionDropsSteer) {
+                    Vec::new()
+                } else {
+                    pending[unsent_from..].to_vec()
+                };
                 state.flush_journal(journal).await?;
                 add_usage(
                     usage,
@@ -166,6 +174,7 @@ pub(super) fn run_rounds<'a>(
                 );
                 state.load_all(&[&conversation.messages]).await?;
                 pending = conversation.packed_messages();
+                pending.extend(steered);
                 pending.extend(state.tool_changes(&pending));
                 previous_message_id = conversation.previous_message_id.clone();
                 state.retain_pending(&mut cursor, &pending);
@@ -1032,6 +1041,12 @@ pub(super) fn run_rounds<'a>(
 
                 state.publish_round_boundary(conversation).await;
                 if interrupted {
+                    if !cancel.stopped()
+                        && !crate::sim::mutated(crate::sim::Mutation::CancelLeavesToolUnsettled)
+                        && let Some(turn) = cursor.operation.as_deref()
+                    {
+                        state.render_round(turn, &pending).await?;
+                    }
                     return Err(NanocodeError::TurnCancelled);
                 }
                 if state.refresh_dynamic_tools(&mut cursor, &mut pending) {

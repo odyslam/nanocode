@@ -10,12 +10,22 @@ pub enum Mutation {
     PromptCacheRetentionDropped,
     PromptCacheTtlDropped,
     CheckpointMissingNoFallback,
+    CheckpointMissingReusesSocket,
     StoreFalseKeepsContinuation,
     UnsortedToolSchemaKeys,
     ChatCompactionRewritesSystem,
     ChatDropsPromptCacheKey,
     AnthropicSingleMessageBreakpoint,
     StoredWsRenewalDropsContinuation,
+    GenerationEofRetried,
+    GenerationEofBeforeSelection,
+    AnthropicFileDropped,
+    FileEstimatedByLength,
+    RetainedFileUncharged,
+    RejectedRetried,
+    InvalidPayloadEchoesRawEvent,
+    ReasoningSummaryDropped,
+    ReasoningSummaryPartIdDropped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

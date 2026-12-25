@@ -121,6 +121,7 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
     fn identified_steer_accepted(
         &self,
         _message_id: String,
+        _identity_json: String,
         _input_json: String,
     ) -> PolicyFuture<'_, bool> {
         Box::pin(async { Ok(false) })
@@ -133,6 +134,7 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
     fn steer_receipt(
         &self,
         _message_id: String,
+        _identity_json: String,
         _input_json: String,
     ) -> PolicyFuture<'_, SteerReceiptStatus> {
         Box::pin(async { Ok(SteerReceiptStatus::Unknown) })

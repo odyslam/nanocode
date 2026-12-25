@@ -382,6 +382,25 @@ pub(crate) fn decode(
     })
 }
 
+fn decode_from_predecessor(
+    session_key: u64,
+    row: &[u8],
+    previous: &[u8],
+    window: &[u8],
+) -> Result<PlainGate, WireError> {
+    if row.first() == Some(&DELTA_WINDOW_MARK) {
+        return decode(session_key, row, window);
+    }
+    if previous.len() <= DELTA_WINDOW_MAX
+        || crate::sim::mutated(crate::sim::Mutation::DeltaUnboundedPredecessor)
+    {
+        return decode(session_key, row, previous);
+    }
+    assert_eq!(window.len(), DELTA_WINDOW_MAX);
+    decode(session_key, row, window)
+        .or_else(|error| decode(session_key, row, previous).map_err(|_| error))
+}
+
 #[must_use]
 pub fn rebuild_gate_rows(
     session_key: u64,
@@ -451,7 +470,6 @@ impl Undelta {
             return Ok(Undone::Record(body));
         }
         let follows = self.seq.checked_add(1) == Some(seq);
-        let windowed = body.first() == Some(&DELTA_WINDOW_MARK);
         let decoded = match &self.previous {
             Previous::Record(record) if follows => {
                 let previous = record_plain(self.session_key, record).ok_or_else(|| {
@@ -461,12 +479,10 @@ impl Undelta {
                 })?;
                 self.window.clear();
                 push_window(&mut self.window, &previous);
-                let dict = if windowed { &self.window[..] } else { &previous[..] };
-                decode(self.session_key, body, dict)
+                decode_from_predecessor(self.session_key, body, &previous, &self.window)
             }
             Previous::Plain(previous) if follows => {
-                let dict = if windowed { &self.window[..] } else { previous.plain() };
-                decode(self.session_key, body, dict)
+                decode_from_predecessor(self.session_key, body, previous.plain(), &self.window)
             }
             _ => {
                 self.orphan = matches!(self.previous, Previous::None);

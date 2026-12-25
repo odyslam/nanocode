@@ -27,6 +27,7 @@ pub enum Mutation {
     /// The migration drops the steers of an unfinished turn.
     /// Spawning a facts-only session the store already holds fails instead of opening it.
     ExistingRefused,
+    DroppedMarkerOrdered,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

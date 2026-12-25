@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 
-pub(super) fn compact(this: &Driver) -> BackendFuture<Result<()>> {
+pub(super) fn compact(this: &Driver, instructions: Option<String>) -> BackendFuture<Result<()>> {
     let state = this.state.clone();
     Box::pin(async move {
         let (accepted, receipt) = oneshot::channel();
@@ -14,10 +14,19 @@ pub(super) fn compact(this: &Driver) -> BackendFuture<Result<()>> {
                 .session()
                 .admit(move || {
                     Box::pin(async move {
-                        state.compaction_cancel.set(Some(cancellation.clone()));
                         if state.life.stopped() {
                             return Err(NanocodeError::AgentStopped);
                         }
+                        if let Some(facts) = state.facts().filter(|facts| facts.facts_only())
+                            && !crate::sim::mutated(crate::sim::Mutation::CompactionWithoutTemplate)
+                            && facts.read(|fold| fold.rendering().is_none()).await?
+                        {
+                            return Err(NanocodeError::InvalidRequest(
+                                "run a turn before compacting a session without a rendering template"
+                                    .to_owned(),
+                            ));
+                        }
+                        state.compaction_cancel.set(Some(cancellation.clone()));
 
                         for cancel in state.cancellations.get().values() {
                             cancel.cancel();
@@ -32,7 +41,13 @@ pub(super) fn compact(this: &Driver) -> BackendFuture<Result<()>> {
                             notified.await;
                         }
                         let mut conversation = state.lend_conversation().await?;
-                        compact_held(Arc::clone(&state), &mut conversation, cancellation).await
+                        compact_held(
+                            Arc::clone(&state),
+                            &mut conversation,
+                            cancellation,
+                            instructions,
+                        )
+                        .await
                     })
                 })
                 .await
@@ -290,15 +305,14 @@ pub(super) fn route(
             .steering()
             .run(move |turns| {
                 Box::pin(async move {
-                    if let (Some(policy), Some(id)) = (&owner.policy, &request_id)
-                        && policy
-                            .identified_steer_accepted(
-                                id.clone(),
-                                serde_json::to_string(&prompt).map_err(provider_error)?,
-                            )
+                    if let (Some(policy), Some(id)) = (&owner.policy, &request_id) {
+                        let (identity, frozen) = owner.steer_identities(&prompt).await?;
+                        if policy
+                            .identified_steer_accepted(id.clone(), identity, frozen)
                             .await?
-                    {
-                        return Ok::<bool, NanocodeError>(true);
+                        {
+                            return Ok::<bool, NanocodeError>(true);
+                        }
                     }
                     let unfinished = match (&owner.policy, &request_id) {
                         (Some(policy), Some(id)) => policy.unfinished_operation(id.clone()).await?,
@@ -366,17 +380,18 @@ fn compact_held(
     state: Arc<State>,
     context: &mut Conversation,
     cancellation: Arc<Cancellation>,
+    instructions: Option<String>,
 ) -> AgentFuture<'_, Result<()>> {
     Box::pin(async move {
         let mut operation = None;
         let mut _compaction_attempt = None;
         if let Some(policy) = &state.policy {
+            let mut input = json!({"provider":"claude","kind":"compact"});
+            if let Some(instructions) = &instructions {
+                input["instructions"] = json!(instructions);
+            }
             let (id, admission) = policy
-                .admit(
-                    durable::candidate_id("compact"),
-                    json!({"provider":"claude","kind":"compact"}),
-                    true,
-                )
+                .admit(durable::candidate_id("compact"), input, true)
                 .await?;
             match admission {
                 Admission::Completed { .. } => return Ok(()),
@@ -423,7 +438,7 @@ fn compact_held(
             .compact_locked(
                 context,
                 &cancellation,
-                CompactionMode::Manual,
+                CompactionMode::Manual(instructions.as_deref()),
                 &cursor,
                 "manual-compact",
             )

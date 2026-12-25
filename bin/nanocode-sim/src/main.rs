@@ -1,3 +1,4 @@
+mod acp;
 mod agents;
 #[cfg(unix)]
 mod alloc;
@@ -33,6 +34,7 @@ mod executor;
 mod external;
 mod faults;
 mod formats;
+mod gatecancel;
 mod gatecells;
 mod gatelog_sim;
 mod gatetable;
@@ -70,6 +72,7 @@ mod pgpool;
 mod pi_parity;
 mod plog;
 mod prompt_cache;
+mod promptimage;
 mod refusals;
 mod repocache;
 mod requestclose;
@@ -101,6 +104,8 @@ mod tidy_probes;
 mod tidy_stamps;
 mod tidy_switches;
 mod tidy_wiring;
+#[path = "../../nanocode/src/turn_spans.rs"]
+mod turn_spans;
 mod turns;
 mod websocket;
 mod whole;
@@ -170,6 +175,7 @@ use crate::{
     slog::{SlogMutation, SlogStats},
     steercarry::{CarryMutation, CarryStats},
     streams::{StreamsMutation, StreamsStats},
+    acp::{AcpMutation, AcpStats},
     sync::{SyncMutation, SyncStats},
     tasks::{TasksMutation, TasksStats},
     turns::{Invariant, PolicyKind, TurnMutation, TurnOptions, TurnStats},
@@ -261,6 +267,7 @@ enum Scenario {
     Memory,
     McpEvents,
     ShardPack,
+    Acp,
 }
 
 struct Args {
@@ -279,6 +286,7 @@ struct Args {
     websocket: WebSocketMutation,
     http_server: HttpServerMutation,
     mpp: MppMutation,
+    acp: AcpMutation,
     sync: SyncMutation,
     streams: StreamsMutation,
     fleet: usize,
@@ -355,12 +363,13 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|computer_fast|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|computer_fast|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|cold_resume_wire|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
        egress: [--mutation widen_allowlist|corrupt_tunnel_byte|rebind_on_connect|trust_private]
        mpp: [--mutation {}]
+       acp: [--mutation {}]
        sync: [--mutation {}]
        streams: [--mutation {}]
        cell_calls: [--mutation {}]
@@ -415,6 +424,7 @@ fn usage() -> ExitCode {
         WebSocketMutation::names(),
         HttpServerMutation::names(),
         MppMutation::names(),
+        AcpMutation::names(),
         SyncMutation::names(),
         StreamsMutation::names(),
         CellCallsMutation::names(),
@@ -504,6 +514,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut websocket = WebSocketMutation::None;
     let mut http_server = HttpServerMutation::None;
     let mut mpp = MppMutation::None;
+    let mut acp = AcpMutation::None;
     let mut sync = SyncMutation::None;
     let mut streams = StreamsMutation::None;
     let mut fleet = 1_usize;
@@ -584,6 +595,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
             "--small-loose-blocks" => nanocode::claude::sim::small_loose_blocks(true),
             "--delta-gates" => nanocode_gatelog::sim::release_gate_deltas(true),
             "--codex-turns" => nanocode_gatelog::sim::release_codex_turns(true),
+            "--codex-input-files" => nanocode_backend_codex::sim::release_input_files(true),
             "--seed-lines" => seed_lines = true,
             "--jobs" => jobs = rest.next()?.parse().ok().filter(|&jobs| jobs > 0)?,
             "--trace-dir" => live::trace_to(rest.next()?),
@@ -656,6 +668,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "websocket" => Scenario::Websocket,
                     "http_server" => Scenario::HttpServer,
                     "mpp" => Scenario::Mpp,
+                    "acp" => Scenario::Acp,
                     "sync" => Scenario::Sync,
                     "streams" => Scenario::Streams,
                     "cell_calls" => Scenario::CellCalls,
@@ -743,6 +756,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::Websocket, Some(name)) => websocket = WebSocketMutation::parse(name)?,
         (Scenario::HttpServer, Some(name)) => http_server = HttpServerMutation::parse(name)?,
         (Scenario::Mpp, Some(name)) => mpp = MppMutation::parse(name)?,
+        (Scenario::Acp, Some(name)) => acp = AcpMutation::parse(name)?,
         (Scenario::Sync, Some(name)) => sync = SyncMutation::parse(name)?,
         (Scenario::Streams, Some(name)) => streams = StreamsMutation::parse(name)?,
         (Scenario::CellCalls, Some(name)) => cell_calls = CellCallsMutation::parse(name)?,
@@ -861,6 +875,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         websocket,
         http_server,
         mpp,
+        acp,
         sync,
         streams,
         fleet,
@@ -953,6 +968,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::Mpp {
         return mpp::replay(seed, args.mpp);
+    }
+    if args.scenario == Scenario::Acp {
+        return acp::replay(seed, args.acp);
     }
     if args.scenario == Scenario::Sync {
         return sync::replay(seed, args.sync);
@@ -1430,6 +1448,7 @@ fn mutations() -> ExitCode {
     add("websocket", WebSocketMutation::names());
     add("http_server", HttpServerMutation::names());
     add("mpp", MppMutation::names());
+    add("acp", AcpMutation::names());
     add("sync", SyncMutation::names());
     add("streams", StreamsMutation::names());
     add("cell_calls", CellCallsMutation::names());
@@ -1530,6 +1549,7 @@ struct Totals {
     websocket_totals: WebSocketStats,
     http_server_totals: HttpServerStats,
     mpp_totals: MppStats,
+    acp_totals: AcpStats,
     sync_totals: SyncStats,
     streams_totals: StreamsStats,
     cell_calls_totals: CellCallsStats,
@@ -1604,6 +1624,7 @@ impl Totals {
         self.websocket_totals.add(&other.websocket_totals);
         self.http_server_totals.add(&other.http_server_totals);
         self.mpp_totals.add(&other.mpp_totals);
+        self.acp_totals.add(&other.acp_totals);
         self.sync_totals.add(&other.sync_totals);
         self.streams_totals.add(&other.streams_totals);
         self.cell_calls_totals.add(&other.cell_calls_totals);
@@ -1713,6 +1734,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.mpp_totals,
+        ),
+        Scenario::Acp => acp::judge(
+            seed,
+            args.acp,
+            args.twice,
+            args.options.verbose,
+            &mut totals.acp_totals,
         ),
         Scenario::Sync => sync::judge_seed(
             seed,
@@ -2304,6 +2332,7 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::Websocket && args.websocket != WebSocketMutation::None)
         || (args.scenario == Scenario::HttpServer && args.http_server != HttpServerMutation::None)
         || (args.scenario == Scenario::Mpp && args.mpp != MppMutation::None)
+        || (args.scenario == Scenario::Acp && args.acp != AcpMutation::None)
         || (args.scenario == Scenario::Sync && args.sync != SyncMutation::None)
         || (args.scenario == Scenario::Streams && args.streams != StreamsMutation::None)
         || (args.scenario == Scenario::CellCalls && args.cell_calls != CellCallsMutation::None)
@@ -2433,6 +2462,7 @@ fn main() -> ExitCode {
         websocket_totals,
         http_server_totals,
         mpp_totals,
+        acp_totals,
         sync_totals,
         streams_totals,
         cell_calls_totals,
@@ -3079,6 +3109,16 @@ fn main() -> ExitCode {
             args.twice,
             args.capture,
             &capture_totals,
+        );
+    }
+    if args.scenario == Scenario::Acp {
+        return acp::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.acp,
+            &acp_totals,
         );
     }
     if args.scenario == Scenario::Sync {

@@ -68,6 +68,7 @@ fn spawn_owner(future: impl std::future::Future<Output = ()> + 'static) -> std::
 }
 
 async fn persist_observer(record: &Arc<CellRecord>) {
+    record.register_observer();
     if crate::sim::mutated(crate::sim::Mutation::ObserverSaveHeld) {
         record.persist(Vec::new()).await;
     } else {
@@ -119,9 +120,9 @@ pub use nanocode_code_mode_engine::{
 };
 use nanocode_tool_contracts::{ToolProcessTraceWire, ToolReceipt};
 pub use replay::{
-    CELL_JOURNAL_VERSION, CellHold, CellJournal, CellJournalHeader, CellJournalSink,
-    CellJournalState, CellJournalUpdate, CellJournals, JournaledCall, JournaledCallState,
-    MovedCells, PendingRestore,
+    CELL_JOURNAL_DROPPED, CELL_JOURNAL_VERSION, CellHold, CellJournal, CellJournalHeader,
+    CellJournalSink, CellJournalState, CellJournalUpdate, CellJournals, JournaledCall,
+    JournaledCallState, MovedCells, PendingRestore,
 };
 use replay::{CellLife, CellRecord, CellStatus, Hold, Replay, ReplayPlan, Restored};
 pub use spec::{
@@ -729,7 +730,20 @@ impl CodeModeRuntime {
         let turn = self.current_turn.load(Ordering::Acquire);
         let mut refused = Vec::new();
         for journal in restored.cells.iter().cloned() {
-            if journal.version != CELL_JOURNAL_VERSION || journal.session_id != context.session_id {
+            let ours = journal.session_id == context.session_id;
+            if ours
+                && journal.is_dropped()
+                && !crate::sim::mutated(crate::sim::Mutation::DroppedKept)
+            {
+                self.cells.update(|registry| {
+                    registry.next_cell_id =
+                        registry.next_cell_id.max(journal.cell_id.saturating_add(1));
+                });
+                retired(&self.cells, &journal.session_id, journals);
+                journals.retire_dropped(&journal);
+                continue;
+            }
+            if journal.version != CELL_JOURNAL_VERSION || !ours {
                 nanocode_trace::warn!(
                     target: "nanocode_code_mode",
                     cell_id = journal.cell_id,
@@ -781,23 +795,11 @@ impl CodeModeRuntime {
         turn: u64,
         epoch: u64,
     ) -> Option<Result<Arc<LiveCell>, Arc<LiveCell>>> {
+        if journal.is_dropped() {
+            return None;
+        }
         let cell_id = journal.cell_id;
-        let cell_context = OwnedToolContext {
-            instruction_revision: context.instruction_revision,
-            model: context.model.clone(),
-            session_id: context.session_id.clone(),
-            root_session_id: context.root_session_id.clone(),
-            call_id: journal.origin_call_id.clone(),
-            turn_id: context.turn_id.clone(),
-            history: Arc::clone(&context.history),
-            output_token_budget: journal
-                .max_output_tokens
-                .unwrap_or(context.output_token_budget),
-            host_context: context.host_context.clone(),
-            tool_settings: context.tool_settings,
-            cell_gate: None,
-            deferred_output: false,
-        };
+        let cell_context = revived_context(context, &journal);
         let stored = journal.stored_values();
         let metadata = crate::toolset::shared_tool_metadata(journal.tools.iter().cloned());
         let catalog = match self.cell_tools(&metadata) {
@@ -812,29 +814,7 @@ impl CodeModeRuntime {
                 return None;
             }
         };
-        let record = Arc::new(CellRecord {
-            cell_id,
-            session_id: journal.session_id.clone(),
-            origin_call_id: journal.origin_call_id.clone(),
-            script: journal.script.clone(),
-            tools: metadata,
-            stored: stored.clone(),
-            started_at_ms: journal.started_at_ms,
-            prelude: journal.prelude,
-            yield_time_ms: journal.yield_time_ms,
-            max_output_tokens: journal.max_output_tokens,
-            journal: nanocode_code_mode_engine::SharedJournal::new(),
-            status: nanocode_sync::Atom::new(CellStatus {
-                observer_call_id: journal.observer_call_id.clone(),
-                observer_yield_ms: journal.observer_yield_ms,
-                observer_since_ms: journal.observer_since_ms,
-                content_returned: journal.content_returned,
-                ..CellStatus::new(CellLife::started(Replay::Replaying))
-            }),
-            hold: watch::channel(journals.holding(&journal.session_id)).0,
-            persistence: journals.persistence(),
-            gate: None,
-        });
+        let record = revived_record(journals, &journal, metadata, stored.clone());
         journals.register(&record);
         let plan = ReplayPlan {
             entries: journal.entries,
@@ -866,7 +846,7 @@ impl CodeModeRuntime {
             admitted
         });
         if !admitted {
-            cell.retire();
+            retire_cell(&self.cells, &cell);
             cell.request_terminate();
             return Some(Err(cell));
         }
@@ -1114,85 +1094,148 @@ impl CodeModeRuntime {
             journals.discard_restored(&context.session_id).await;
             journals.release_finished(&context.session_id).await;
         }
+        let yields = (source.yield_time_ms, preempt);
+        let admission = (admission_epoch, started_at);
+        let cell = match self.admit(source, tools, context, admission).await {
+            Ok(cell) => cell,
+            Err(refused) => return refused,
+        };
+        let budget = (started_at, output_token_budget);
+        self.observe_started(&cell, yields, budget, turn_id.as_deref(), observer)
+            .await
+    }
+
+    async fn admit(
+        &self,
+        source: ParsedExecSource,
+        tools: Arc<dyn CodeModeToolset>,
+        context: OwnedToolContext,
+        (admission_epoch, started_at): (u64, Instant),
+    ) -> Result<Arc<LiveCell>, CodeModeExecution> {
+        let output_token_budget = context.output_token_budget;
         let stored = HashMap::clone(&self.stored.get());
         let metadata = tools.shared_nested_tool_metadata();
         let catalog = match self.cell_tools(&metadata) {
             Ok(catalog) => catalog,
-            Err(message) => return failed_execution(started_at, &message, Vec::new()),
+            Err(message) => return Err(failed_execution(started_at, &message, Vec::new())),
         };
-        let cell = {
-            let cell_id = self.cells.update(CellRegistry::allocate_cell_id);
-            nanocode_trace::Span::current().record("cell.id", cell_id);
-            let record = self.journals.as_ref().map(|journals| {
-                let record = Arc::new(CellRecord {
-                    cell_id,
-                    session_id: context.session_id.clone(),
-                    origin_call_id: context.call_id.clone(),
-                    script: source.code.clone(),
-                    tools: metadata,
-                    stored: stored.clone(),
-                    started_at_ms: Some(replay::wall_ms()),
-                    prelude: self.prelude.is_some(),
-                    yield_time_ms: source.yield_time_ms.unwrap_or(millis(self.yields.exec)),
-                    max_output_tokens: Some(output_token_budget),
-                    journal: nanocode_code_mode_engine::SharedJournal::new(),
-                    status: nanocode_sync::Atom::new(CellStatus {
-                        observer_since_ms: Some(replay::wall_ms()),
-                        ..CellStatus::new(CellLife::started(Replay::Live))
-                    }),
-                    hold: watch::channel(journals.holding(&context.session_id)).0,
-                    persistence: journals.persistence(),
-                    gate: context.cell_gate.clone(),
-                });
-                journals.register(&record);
-                record
-            });
-            if !self.cells.read(|registry| registry.admits(admission_epoch)) {
-                if let Some(record) = &record {
-                    record.forget();
-                }
-                return terminated_execution(tools.as_ref(), started_at, output_token_budget);
-            }
-            let cell = Arc::new(LiveCell::spawn(
-                cell_id,
-                self.current_turn.load(Ordering::Acquire),
-                source.code,
-                tools,
-                catalog,
-                context,
-                stored,
-                Arc::clone(&self.stored),
-                Arc::clone(&self.host),
-                self.prelude.clone(),
-                self.limits,
-                record.map(|record| (record, None)),
+        let cell_id = self.allocate_cell_id(&context.session_id);
+        nanocode_trace::Span::current().record("cell.id", cell_id);
+        let record = self.journals.as_ref().map(|journals| {
+            self.fresh_record(journals, cell_id, metadata, &stored, &source, &context)
+        });
+        if !self.cells.read(|registry| registry.admits(admission_epoch)) {
+            return Err(terminated_execution(
+                tools.as_ref(),
+                started_at,
+                output_token_budget,
             ));
-            let admitted = self.cells.update(|registry| {
-                let admitted = registry.admits(admission_epoch);
-                if admitted {
-                    registry.live_cells.insert(cell_id, Arc::clone(&cell));
-                }
-                admitted
-            });
-            if !admitted {
-                cell.retire();
-                cell.request_terminate();
-                cell.join().await;
-                if let Some(record) = &cell.record {
-                    record.forget();
-                }
-                return terminated_execution(cell.tools.as_ref(), started_at, output_token_budget);
+        }
+        let cell = Arc::new(LiveCell::spawn(
+            cell_id,
+            self.current_turn.load(Ordering::Acquire),
+            source.code,
+            tools,
+            catalog,
+            context,
+            stored,
+            Arc::clone(&self.stored),
+            Arc::clone(&self.host),
+            self.prelude.clone(),
+            self.limits,
+            record.map(|record| (record, None)),
+        ));
+        let admitted = self.cells.update(|registry| {
+            let admitted = registry.admits(admission_epoch);
+            if admitted {
+                registry.live_cells.insert(cell_id, Arc::clone(&cell));
             }
-            cell
+            admitted
+        });
+        if !admitted {
+            retire_cell(&self.cells, &cell);
+            cell.request_terminate();
+            cell.join().await;
+            return Err(terminated_execution(
+                cell.tools.as_ref(),
+                started_at,
+                output_token_budget,
+            ));
+        }
+        Ok(cell)
+    }
+
+    fn allocate_cell_id(&self, session_id: &str) -> u64 {
+        let journals = self
+            .journals
+            .as_ref()
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::CancelReusesCellId));
+        let Some(journals) = journals else {
+            return self.cells.update(CellRegistry::allocate_cell_id);
         };
+        loop {
+            let floor = self.cells.read(|registry| registry.next_cell_id);
+            let cell_id = journals.reserve_cell_id(session_id, floor);
+            let claimed = self.cells.update(|registry| {
+                let claimed = registry.next_cell_id <= cell_id;
+                if claimed {
+                    registry.next_cell_id = cell_id.saturating_add(1);
+                }
+                claimed
+            });
+            if claimed {
+                return cell_id;
+            }
+        }
+    }
+
+    fn fresh_record(
+        &self,
+        journals: &CellJournals,
+        cell_id: u64,
+        tools: Arc<[Arc<Value>]>,
+        stored: &HashMap<String, Arc<RawValue>>,
+        source: &ParsedExecSource,
+        context: &OwnedToolContext,
+    ) -> Arc<CellRecord> {
+        let record = Arc::new(CellRecord {
+            cell_id,
+            session_id: context.session_id.clone(),
+            origin_call_id: context.call_id.clone(),
+            script: source.code.clone(),
+            tools,
+            stored: stored.clone(),
+            started_at_ms: Some(replay::wall_ms()),
+            prelude: self.prelude.is_some(),
+            yield_time_ms: source.yield_time_ms.unwrap_or(millis(self.yields.exec)),
+            max_output_tokens: Some(context.output_token_budget),
+            journal: nanocode_code_mode_engine::SharedJournal::new(),
+            status: nanocode_sync::Atom::new(CellStatus {
+                observer_since_ms: Some(replay::wall_ms()),
+                ..CellStatus::new(CellLife::started(Replay::Live))
+            }),
+            hold: watch::channel(journals.holding(&context.session_id)).0,
+            persistence: journals.persistence(),
+            gate: context.cell_gate.clone(),
+        });
+        journals.register(&record);
+        record
+    }
+
+    async fn observe_started(
+        &self,
+        cell: &Arc<LiveCell>,
+        (yield_time_ms, preempt): (Option<u64>, Preemption),
+        (started_at, output_token_budget): (Instant, usize),
+        turn_id: Option<&str>,
+        observer: &mut dyn CodeModeObserver,
+    ) -> CodeModeExecution {
         let claim = cell.claim();
-        let choice = match source.yield_time_ms {
+        let choice = match yield_time_ms {
             Some(_) => YieldChoice::Named,
             None => YieldChoice::Default,
         };
-        let yield_after = source
-            .yield_time_ms
-            .map_or(self.yields.exec, Duration::from_millis);
+        let yield_after = yield_time_ms.map_or(self.yields.exec, Duration::from_millis);
         let yield_after = observer_yield_timeout(yield_after);
         let (mut execution, running) = cell
             .observe(
@@ -1200,7 +1243,7 @@ impl CodeModeRuntime {
                 ObservationStart::Instant(started_at),
                 ObservationMode::Started(yield_after, preempt, choice),
                 Some(output_token_budget),
-                Some((&cell.origin_call_id, turn_id.as_deref())),
+                Some((&cell.origin_call_id, turn_id)),
                 observer,
             )
             .await;
@@ -1216,7 +1259,7 @@ impl CodeModeRuntime {
         });
         nanocode_trace::Span::current().record("running", running);
         if !running {
-            self.remove_and_join(&cell).await;
+            self.remove_and_join(cell).await;
         }
         execution
     }
@@ -1402,6 +1445,71 @@ impl CodeModeRuntime {
     }
 }
 
+fn retired(cells: &Atom<CellRegistry>, session_id: &str, journals: &CellJournals) {
+    cells.update(|registry| {
+        registry
+            .finished
+            .entry(session_id.to_owned())
+            .or_insert_with(|| journals.clone());
+    });
+}
+
+fn retire_cell(cells: &Atom<CellRegistry>, cell: &LiveCell) {
+    if let Some(journals) = cell.retire() {
+        retired(cells, &cell.session_id, &journals);
+    }
+}
+
+fn revived_context(context: &OwnedToolContext, journal: &CellJournal) -> OwnedToolContext {
+    OwnedToolContext {
+        instruction_revision: context.instruction_revision,
+        model: context.model.clone(),
+        session_id: context.session_id.clone(),
+        root_session_id: context.root_session_id.clone(),
+        call_id: journal.origin_call_id.clone(),
+        turn_id: context.turn_id.clone(),
+        history: Arc::clone(&context.history),
+        output_token_budget: journal
+            .max_output_tokens
+            .unwrap_or(context.output_token_budget),
+        host_context: context.host_context.clone(),
+        tool_settings: context.tool_settings,
+        cell_gate: None,
+        deferred_output: false,
+    }
+}
+
+fn revived_record(
+    journals: &CellJournals,
+    journal: &CellJournal,
+    tools: Arc<[Arc<Value>]>,
+    stored: HashMap<String, Arc<RawValue>>,
+) -> Arc<CellRecord> {
+    Arc::new(CellRecord {
+        cell_id: journal.cell_id,
+        session_id: journal.session_id.clone(),
+        origin_call_id: journal.origin_call_id.clone(),
+        script: journal.script.clone(),
+        tools,
+        stored,
+        started_at_ms: journal.started_at_ms,
+        prelude: journal.prelude,
+        yield_time_ms: journal.yield_time_ms,
+        max_output_tokens: journal.max_output_tokens,
+        journal: nanocode_code_mode_engine::SharedJournal::new(),
+        status: nanocode_sync::Atom::new(CellStatus {
+            observer_call_id: journal.observer_call_id.clone(),
+            observer_yield_ms: journal.observer_yield_ms,
+            observer_since_ms: journal.observer_since_ms,
+            content_returned: journal.content_returned,
+            ..CellStatus::new(CellLife::started(Replay::Replaying))
+        }),
+        hold: watch::channel(journals.holding(&journal.session_id)).0,
+        persistence: journals.restored_persistence(journal.finished),
+        gate: None,
+    })
+}
+
 fn finish_cell_span(
     span: &nanocode_trace::Span,
     execution: &CodeModeExecution,
@@ -1511,7 +1619,7 @@ impl CodeModeControl {
             .cells
             .update(|registry| std::mem::take(&mut registry.finished));
         for (session_id, journals) in finished {
-            spawn(async move { journals.forget_finished(&session_id).await });
+            spawn(journals.forget_finished(&session_id));
         }
     }
 
@@ -1553,7 +1661,7 @@ impl CodeModeControl {
                 .collect::<Vec<_>>()
         });
         for cell in &cells {
-            cell.retire();
+            retire_cell(&self.cells, cell);
             cell.request_terminate();
         }
         for cell in cells {
@@ -1572,7 +1680,7 @@ impl CodeModeControl {
         });
         let cells = cells.into_values().collect::<Vec<_>>();
         for cell in &cells {
-            cell.retire();
+            retire_cell(&self.cells, cell);
             cell.request_terminate();
         }
         for cell in cells {
@@ -1791,11 +1899,10 @@ impl LiveCell {
         }
     }
 
-    fn retire(&self) {
-        if let Some(record) = &self.record {
-            record.update(|status| status.life = CellLife::Retired);
-            record.forget();
-        }
+    fn retire(&self) -> Option<CellJournals> {
+        let record = self.record.as_ref()?;
+        record.update(|status| status.life = CellLife::Retired);
+        record.forget()
     }
 
     fn detach(&self, sink: Box<dyn CodeModeObserver>) {
@@ -2285,7 +2392,8 @@ async fn observe_cell(
             .notifications
             .push(CodeModeNotification::new(&cell.origin_call_id, notice));
     }
-    if let Some(record) = &cell.record {
+    let advances = running || crate::sim::mutated(crate::sim::Mutation::FinishedAdvancesReturned);
+    if advances && let Some(record) = &cell.record {
         record.update(|status| status.content_returned = observation.content_seen);
     }
     observation.truncated |= execution.truncated;
@@ -3099,25 +3207,7 @@ impl CellCalls<'_, '_> {
         queued_at: Option<Instant>,
     ) {
         let nested_call_id = format!("{}/code-{id}", self.context.call_id);
-        let persists = self
-            .journal
-            .as_ref()
-            .is_some_and(|record| record.persistence.is_some());
-        let mut journaled = (self.record.is_some() || persists).then(|| JournaledCall {
-            id,
-            call_id: nested_call_id.clone(),
-            name: name.clone(),
-            input: input.clone(),
-            host,
-            state: JournaledCallState::Running,
-        });
-        if let Some(record) = self.record
-            && let Some(call) = journaled.take()
-        {
-            let shared = Arc::new(call);
-            record.update(|status| status.calls.insert(id, Arc::clone(&shared)));
-            journaled = persists.then(|| JournaledCall::clone(&shared));
-        }
+        let (journaled, persists) = self.journaled(id, &nested_call_id, &name, &input, host);
         let started = nanocode_platform::now();
         let input = Arc::new(input);
         let admitted = self.unlogged.admit(&name);
@@ -3127,40 +3217,8 @@ impl CellCalls<'_, '_> {
             Some(guard) if admitted > guard.calls_per_tool => Nested::Refuse(guard.calls_per_tool),
             _ => Nested::Run,
         };
-        let external = matches!(how, Nested::Run)
-            && self
-                .context
-                .cell_gate
-                .as_ref()
-                .is_some_and(|gate| gate.needs_row(&name));
-        let gate = self
-            .context
-            .cell_gate
-            .as_ref()
-            .filter(|gate| external && !gate.gated())
-            .map(Arc::clone);
-        self.pending_receipts.calls.insert(
-            id,
-            PendingCall {
-                call_id: nested_call_id.clone(),
-                name: name.clone(),
-                input: Arc::clone(&input),
-                started,
-                started_after_ns: u64::try_from(
-                    started.duration_since(self.actor_started_at).as_nanos(),
-                )
-                .unwrap_or(u64::MAX),
-                logged,
-            },
-        );
-        let _ = self.updates.send(CellUpdate::NestedCallStarted {
-            call_id: nested_call_id,
-            name: name.clone(),
-            input: Arc::clone(&input),
-            started,
-            delivered: false,
-            logged,
-        });
+        let gating = self.gating(how, &name);
+        self.announce(id, nested_call_id, &name, &input, (started, logged));
         if persists {
             self.unstarted.fetch_add(1, Ordering::AcqRel);
         }
@@ -3169,7 +3227,7 @@ impl CellCalls<'_, '_> {
             self.journal.clone(),
             journaled,
             Arc::clone(self.unstarted),
-            (gate, external),
+            gating,
             move |refused| {
                 execute_nested_call(
                     tools,
@@ -3190,6 +3248,84 @@ impl CellCalls<'_, '_> {
                 )
             },
         )));
+    }
+
+    fn journaled(
+        &self,
+        id: u64,
+        call_id: &str,
+        name: &str,
+        input: &Value,
+        host: bool,
+    ) -> (Option<JournaledCall>, bool) {
+        let persists = self
+            .journal
+            .as_ref()
+            .is_some_and(|record| record.persistence.is_some());
+        let mut journaled = (self.record.is_some() || persists).then(|| JournaledCall {
+            id,
+            call_id: call_id.to_owned(),
+            name: name.to_owned(),
+            input: input.clone(),
+            host,
+            state: JournaledCallState::Running,
+        });
+        if let Some(record) = self.record
+            && let Some(call) = journaled.take()
+        {
+            let shared = Arc::new(call);
+            record.update(|status| status.calls.insert(id, Arc::clone(&shared)));
+            journaled = persists.then(|| JournaledCall::clone(&shared));
+        }
+        (journaled, persists)
+    }
+
+    fn gating(
+        &self,
+        how: Nested,
+        name: &str,
+    ) -> (Option<Arc<dyn nanocode_tool_contracts::CellGate>>, bool) {
+        let run = matches!(how, Nested::Run);
+        let cell_gate = self.context.cell_gate.as_ref();
+        let external = run && cell_gate.is_some_and(|gate| gate.needs_row(name));
+        let gate = cell_gate
+            .filter(|gate| external && !gate.gated())
+            .map(Arc::clone);
+        let unrecorded = crate::sim::mutated(crate::sim::Mutation::UnrecordedCallRuns);
+        let recorded_first = external || (run && cell_gate.is_none() && !unrecorded);
+        (gate, recorded_first)
+    }
+
+    fn announce(
+        &mut self,
+        id: u64,
+        call_id: String,
+        name: &str,
+        input: &Arc<Value>,
+        (started, logged): (Instant, bool),
+    ) {
+        self.pending_receipts.calls.insert(
+            id,
+            PendingCall {
+                call_id: call_id.clone(),
+                name: name.to_owned(),
+                input: Arc::clone(input),
+                started,
+                started_after_ns: u64::try_from(
+                    started.duration_since(self.actor_started_at).as_nanos(),
+                )
+                .unwrap_or(u64::MAX),
+                logged,
+            },
+        );
+        let _ = self.updates.send(CellUpdate::NestedCallStarted {
+            call_id,
+            name: name.to_owned(),
+            input: Arc::clone(input),
+            started,
+            delivered: false,
+            logged,
+        });
     }
 
     fn queue(&self, id: u64, name: String, input: Value, host: bool) {
@@ -3963,7 +4099,7 @@ async fn journaled_call<F: std::future::Future<Output = CompletedNestedCall>>(
     journal: Option<Arc<CellRecord>>,
     call: Option<JournaledCall>,
     unstarted: Arc<AtomicUsize>,
-    (gate, external): (Option<Arc<dyn nanocode_tool_contracts::CellGate>>, bool),
+    (gate, recorded_first): (Option<Arc<dyn nanocode_tool_contracts::CellGate>>, bool),
     execution: impl FnOnce(Option<String>) -> F,
 ) -> CompletedNestedCall {
     let mut refused = match &gate {
@@ -3976,7 +4112,7 @@ async fn journaled_call<F: std::future::Future<Output = CompletedNestedCall>>(
     };
     let recorded = journal.recorded(vec![call]).await;
     unstarted.fetch_sub(1, Ordering::AcqRel);
-    if external
+    if recorded_first
         && refused.is_none()
         && let Err(error) = recorded
     {

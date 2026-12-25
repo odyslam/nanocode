@@ -98,6 +98,7 @@ pub(super) enum Command {
     },
     Compact {
         parent: Option<nanocode_trace::Span>,
+        instructions: Option<String>,
         result: oneshot::Sender<Result<()>>,
     },
     AppendDeveloperMessage {
@@ -110,6 +111,11 @@ pub(super) enum Command {
     SideQuestion {
         question: String,
         result: oneshot::Sender<Result<nanocode_agent_core::SideAnswer>>,
+    },
+    GenerateTitle {
+        content: String,
+        model: Model,
+        result: oneshot::Sender<Result<Option<String>>>,
     },
     Shutdown,
 }

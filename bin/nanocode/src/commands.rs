@@ -2,7 +2,7 @@ pub const COMMANDS: [(&str, &str, &str); 55] = [
     (
         "/model",
         "[model]",
-        "choose the model, thinking and speed for a new thread; tempo/<model> runs on the Tempo gateway; /default saves the selection for future launches",
+        "choose a model, thinking and speed for a new thread · /model tempo/ browses paid models · /default saves the selection",
     ),
     (
         "/harness",
@@ -43,7 +43,7 @@ pub const COMMANDS: [(&str, &str, &str); 55] = [
     (
         "/login",
         "[codex|claude|google|antigravity|google-ai-plan|vertex|tempo|opencode]",
-        "sign in with ChatGPT, Claude, Google (Antigravity subscription), Vertex AI, Tempo ID or OpenCode; alone opens the provider picker; explicit Google API key, gateway and Vertex configuration is preserved",
+        "sign in with ChatGPT, Claude, Google (Antigravity subscription), Vertex AI or OpenCode, or view the Tempo wallet; alone opens the provider picker; explicit Google API key, gateway and Vertex configuration is preserved",
     ),
     (
         "/provider",
@@ -51,14 +51,9 @@ pub const COMMANDS: [(&str, &str, &str); 55] = [
         "choose a provider to sign in to (as /login)",
     ),
     (
-        "/fund",
-        "[usd]",
-        "buy MACH by card on Tempo ID for the Tempo account that pays for tools and tempo/ models",
-    ),
-    (
-        "/account",
-        "",
-        "open Tempo ID and show the Tempo account nanocode pays from",
+        "/wallet",
+        "[fund [usd] | 2fa | limit [usd]]",
+        "show the Tempo balance, buy MACH, add a passkey or change the 30-day spending limit",
     ),
     (
         "/pass",
@@ -167,6 +162,11 @@ pub const COMMANDS: [(&str, &str, &str); 55] = [
         "toggle mouse capture for native text selection",
     ),
     (
+        "/vim",
+        "[on|off]",
+        "toggle vim modal editing in the composer",
+    ),
+    (
         "/help",
         "",
         "browse every command; type to filter by name, description or section",
@@ -208,8 +208,9 @@ pub const COMMANDS: [(&str, &str, &str); 55] = [
     ("/exit", "", "exit nanocode (alias of /quit)"),
 ];
 
-pub const ALIASES: [(&str, &str); 11] = [
+pub const ALIASES: [(&str, &str); 12] = [
     ("/m", "/model"),
+    ("/models", "/model"),
     ("/reasoning", "/thinking"),
     ("/tier", "/fast"),
     ("/defaults", "/default"),
@@ -481,23 +482,12 @@ impl App {
     fn argument_words(
         &self,
         command: &str,
+        partial: &str,
         extra: Option<(&'static str, &'static str)>,
     ) -> Vec<(String, String)> {
         let capabilities = self.model.capabilities(nanocode::ModelTransport::Native);
         match command {
-            "/model" => crate::models::catalog(&self.host.config.clients)
-                .into_iter()
-                .flat_map(|group| group.models)
-                .map(|(route, model, about)| {
-                    let name = model.display_name();
-                    let detail = if name == model.as_str() {
-                        about.unwrap_or_default()
-                    } else {
-                        name.to_owned()
-                    };
-                    (route.label(&model), detail)
-                })
-                .collect(),
+            "/model" => crate::models::completions(&self.host.config.clients, partial),
             "/thinking" | "/effort" => capabilities
                 .thinking()
                 .map(|thinking| {
@@ -517,13 +507,15 @@ impl App {
                 })
                 .collect(),
             "/harness" | "/theme" | "/login" | "/provider" | "/agents" | "/hands" | "/default"
-            | "/ultrafast" | "/images" | "/sound" | "/statusline" | "/mcp" => listed(extra)
-                .find(|(listed, _, _)| *listed == command)
-                .map(|(_, usage, _)| literal_words(usage))
-                .unwrap_or_default()
-                .into_iter()
-                .map(|word| (word.to_owned(), String::new()))
-                .collect(),
+            | "/ultrafast" | "/images" | "/sound" | "/statusline" | "/mcp" | "/vim" => {
+                listed(extra)
+                    .find(|(listed, _, _)| *listed == command)
+                    .map(|(_, usage, _)| literal_words(usage))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|word| (word.to_owned(), String::new()))
+                    .collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -537,7 +529,7 @@ impl App {
         if partial.contains(' ') {
             return None;
         }
-        let words = self.argument_words(canonical(name), extra);
+        let words = self.argument_words(canonical(name), partial, extra);
         let candidates = ranked(
             partial,
             words.iter().map(|(word, detail)| {

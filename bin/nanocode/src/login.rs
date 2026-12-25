@@ -3,7 +3,6 @@ use nanocode::{
     claude::{ClaudeHomeLogin, subscription::ClaudeSubscriptionStatus},
     codex::auth::{ChatGptLogin, chatgpt_account_file, chatgpt_auth_file},
 };
-use nanocode_mpp::tempo_id::{self, DeviceLogin};
 use nanocode_sync::mpsc::{Receiver, UnboundedSender, WeakSender, channel, unbounded_channel};
 use nanocode_tui::transcript::NoticeLevel;
 
@@ -30,9 +29,7 @@ impl App {
                 NoticeLevel::Info,
                 "named accounts work with /login claude@NAME and /login codex@NAME",
             ),
-            "tempo" => {
-                nanocode_platform::spawn_task(tempo(tx));
-            }
+            "tempo" => self.wallet(""),
             "opencode" | "opencode-go" => {
                 nanocode_platform::spawn_task(opencode(tx));
             }
@@ -150,7 +147,7 @@ impl App {
                 };
                 nanocode_platform::spawn_task(google(
                     self.tx.clone(),
-                    self.host.config.google.clone(),
+                    self.host.clone(),
                     method,
                     model,
                     next,
@@ -158,14 +155,6 @@ impl App {
                 ));
             }
         }
-    }
-
-    pub(crate) fn fund(&mut self, argument: &str) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "fund", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
-        nanocode_platform::spawn_task(fund(
-            self.tx.clone(),
-            argument.trim().trim_start_matches('$').to_owned(),
-        ));
     }
 
     pub(crate) fn pass(&mut self, argument: &str) {
@@ -222,11 +211,6 @@ impl App {
         } else {
             nanocode_platform::spawn_task(task);
         }
-    }
-
-    pub(crate) fn account(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "account", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
-        nanocode_platform::spawn_task(account(self.tx.clone()));
     }
 }
 
@@ -362,7 +346,7 @@ async fn claude(
 
 async fn google(
     tx: UnboundedSender<AppEvent>,
-    args: crate::cli::GoogleArgs,
+    host: crate::host::Host,
     method: Option<nanocode::antigravity::AuthMethod>,
     model: String,
     next: String,
@@ -371,6 +355,7 @@ async fn google(
         nanocode_sync::mpsc::UnboundedReceiver<String>,
     ),
 ) {
+    let args = &host.config.google;
     let mut report = crate::setup::Report::Notices {
         events: tx.clone(),
         codes: Some(codes),
@@ -392,6 +377,7 @@ async fn google(
     };
     match crate::setup::google(&config, &model, &mut report).await {
         Ok(account) => {
+            host.reset_google_connection();
             let text = match config.method {
                 Some(AuthMethod::GoogleAiPlan) => format!(
                     "signed in to the Google AI plan; restart with nanocode -m {model} \
@@ -418,31 +404,6 @@ async fn google(
     }
 }
 
-const TEMPO_PAYS: &str = "it pays for the Tempo gateway's and Mercator's tools and the Tempo services shell commands reach, and --gateway tempo pays for models with it; /fund buys MACH by card";
-
-async fn tempo(tx: UnboundedSender<AppEvent>) {
-    let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
-    let login = match DeviceLogin::start(nanocode_mpp::tx::CHAIN_ID).await {
-        Ok(login) => login,
-        Err(error) => return notice(NoticeLevel::Error, format!("login tempo: {error}")),
-    };
-    notice(
-        NoticeLevel::Info,
-        format!(
-            "{}\nCheck that it shows {}",
-            browse("Tempo ID sign-in", login.verification_url()),
-            login.user_code()
-        ),
-    );
-    match login.complete().await {
-        Ok(account) => notice(
-            NoticeLevel::Info,
-            format!("signed in with Tempo ID as {account}; {TEMPO_PAYS}"),
-        ),
-        Err(error) => notice(NoticeLevel::Error, format!("login tempo: {error}")),
-    }
-}
-
 async fn opencode(tx: UnboundedSender<AppEvent>) {
     let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
     let login = match crate::opencode_console::DeviceLogin::start().await {
@@ -464,36 +425,6 @@ async fn opencode(tx: UnboundedSender<AppEvent>) {
         ),
         Err(error) => notice(NoticeLevel::Error, format!("login opencode: {error}")),
     }
-}
-
-async fn fund(tx: UnboundedSender<AppEvent>, amount: String) {
-    let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
-    let account = match nanocode_mpp::accounts::default_active_account() {
-        Ok(account) => account,
-        Err(error) => return notice(NoticeLevel::Error, format!("fund: {error}")),
-    };
-    let url = tempo_id::deposit_url(account, nanocode_mpp::tx::CHAIN_ID, Some(&amount));
-    notice(
-        NoticeLevel::Info,
-        format!(
-            "{}\nMACH bought there goes to the Tempo account {account}, and nanocode pays with it once it arrives",
-            browse("the Tempo ID deposit page", &url)
-        ),
-    );
-}
-
-async fn account(tx: UnboundedSender<AppEvent>) {
-    let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
-    let held = match nanocode_mpp::accounts::default_active_account() {
-        Ok(account) => {
-            format!("nanocode pays from the Tempo account {account}; /fund buys MACH for it")
-        }
-        Err(_) => "/login tempo signs nanocode in with Tempo ID".to_owned(),
-    };
-    notice(
-        NoticeLevel::Info,
-        format!("{}\n{held}", browse("Tempo ID", tempo_id::TEMPO_ID_URL)),
-    );
 }
 
 pub(crate) fn opens_browser(no_browser: bool) -> bool {

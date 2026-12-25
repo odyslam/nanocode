@@ -77,7 +77,12 @@ pub fn apply(clients: ModelClients, gateway: bool) -> Result<ModelClients, Strin
             }
         }
         OpenAiEndpoint::Custom(base) => {
-            clients = clients.unlisted_models(nanocode::HarnessFamily::Codex);
+            clients = clients
+                .unlisted_models(nanocode::HarnessFamily::Codex)
+                .custom_openai(crate::host::CustomOpenAi {
+                    base_url: base.clone(),
+                    api_key: key.as_ref().map(|(_, key)| key.clone()),
+                });
             let auth = match key {
                 Some((_, key)) => nanocode::codex::OpenAiAuth::api_key(key),
                 None => nanocode::codex::OpenAiAuth::gateway_managed(),
@@ -85,6 +90,7 @@ pub fn apply(clients: ModelClients, gateway: bool) -> Result<ModelClients, Strin
             clients = clients.openai(move || {
                 nanocode::OpenAi::builder(auth.clone())
                     .api_base_url(base.clone())
+                    .custom_model_function_tools()
                     .transport(nanocode::codex::transport::ResponsesTransport::Https)
             });
         }

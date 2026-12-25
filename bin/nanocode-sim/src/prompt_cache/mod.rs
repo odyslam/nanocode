@@ -17,6 +17,8 @@ pub enum PromptCacheMutation {
     ToolHostNestedToolsUnsorted,
     ToolHostDirectToolsUnsorted,
     ToolHostCodeModePinsSkipped,
+    ToolHostDirectFallbackDisabled,
+    ToolHostPromptFileOmitted,
     CodeModeExecDescPlatformDrift,
     CodeModeReplayWallTimeResets,
     SubagentsIdBeforePreamble,
@@ -33,12 +35,16 @@ pub enum PromptCacheMutation {
     ClaudeOpenAiIndexShiftedMessageId,
     ClaudeOpenAiForkChangesCacheKey,
     ClaudeCompactionDropsEffortUpdates,
+    ClaudeCompactionDropsSteer,
     ClaudeCompactionRewritesCachedMedia,
+    ClaudeCompactionDropsInstructions,
     ClaudeToolSchemaKeysUncanonicalized,
     ClaudeBlobImageSizeUsesUrlLen,
     ClaudeSubscriptionDropsDefaultOneHourCache,
     CodexPromptCacheRetentionDropped,
     CodexPromptCacheTtlDropped,
+    CodexReasoningSummaryDropped,
+    CodexReasoningSummaryPartIdDropped,
     CodexUnsortedToolSchemaKeys,
     CodexResumedDeltaCleared,
     CodexFactsSessionIdUnrestored,
@@ -51,6 +57,13 @@ pub enum PromptCacheMutation {
     CodexAnthropicSingleMessageBreakpoint,
     CodexChildInheritsParentSessionCacheKey,
     CodexStoredWsRenewalDropsContinuation,
+    CodexToolFileOmitted,
+    CodexInputFileUngated,
+    CodexAnthropicFileDropped,
+    CodexFileEstimatedByLength,
+    CodexRetainedFileUncharged,
+    CodexNestedPdfHidden,
+    CodexCompactionUsageDropped,
     AgyResumeRebuildsPrefix,
     AgyForkPrefixDiverges,
     AgySubscriptionSessionConstant,
@@ -74,6 +87,11 @@ pub enum PromptCacheMutation {
     PiOpenAiFunctionCallOmitsStatus,
     PiGoogleRawThoughtsEchoed,
     PiGoogleSessionIdOmitted,
+    PiPromptFileDropped,
+    PiToolFileDropped,
+    PiGemmaFileSent,
+    PiGemmaFileEstimated,
+    PiFileEstimatedByLength,
 }
 
 impl PromptCacheMutation {
@@ -83,6 +101,8 @@ impl PromptCacheMutation {
         Self::ToolHostNestedToolsUnsorted,
         Self::ToolHostDirectToolsUnsorted,
         Self::ToolHostCodeModePinsSkipped,
+        Self::ToolHostDirectFallbackDisabled,
+        Self::ToolHostPromptFileOmitted,
         Self::CodeModeExecDescPlatformDrift,
         Self::CodeModeReplayWallTimeResets,
         Self::SubagentsIdBeforePreamble,
@@ -99,12 +119,16 @@ impl PromptCacheMutation {
         Self::ClaudeOpenAiIndexShiftedMessageId,
         Self::ClaudeOpenAiForkChangesCacheKey,
         Self::ClaudeCompactionDropsEffortUpdates,
+        Self::ClaudeCompactionDropsSteer,
         Self::ClaudeCompactionRewritesCachedMedia,
+        Self::ClaudeCompactionDropsInstructions,
         Self::ClaudeToolSchemaKeysUncanonicalized,
         Self::ClaudeBlobImageSizeUsesUrlLen,
         Self::ClaudeSubscriptionDropsDefaultOneHourCache,
         Self::CodexPromptCacheRetentionDropped,
         Self::CodexPromptCacheTtlDropped,
+        Self::CodexReasoningSummaryDropped,
+        Self::CodexReasoningSummaryPartIdDropped,
         Self::CodexUnsortedToolSchemaKeys,
         Self::CodexResumedDeltaCleared,
         Self::CodexFactsSessionIdUnrestored,
@@ -117,6 +141,13 @@ impl PromptCacheMutation {
         Self::CodexAnthropicSingleMessageBreakpoint,
         Self::CodexChildInheritsParentSessionCacheKey,
         Self::CodexStoredWsRenewalDropsContinuation,
+        Self::CodexToolFileOmitted,
+        Self::CodexInputFileUngated,
+        Self::CodexAnthropicFileDropped,
+        Self::CodexFileEstimatedByLength,
+        Self::CodexRetainedFileUncharged,
+        Self::CodexNestedPdfHidden,
+        Self::CodexCompactionUsageDropped,
         Self::AgyResumeRebuildsPrefix,
         Self::AgyForkPrefixDiverges,
         Self::AgySubscriptionSessionConstant,
@@ -140,6 +171,11 @@ impl PromptCacheMutation {
         Self::PiOpenAiFunctionCallOmitsStatus,
         Self::PiGoogleRawThoughtsEchoed,
         Self::PiGoogleSessionIdOmitted,
+        Self::PiPromptFileDropped,
+        Self::PiToolFileDropped,
+        Self::PiGemmaFileSent,
+        Self::PiGemmaFileEstimated,
+        Self::PiFileEstimatedByLength,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -157,6 +193,8 @@ impl PromptCacheMutation {
             Self::ToolHostNestedToolsUnsorted => "tool_host_nested_tools_unsorted",
             Self::ToolHostDirectToolsUnsorted => "tool_host_direct_tools_unsorted",
             Self::ToolHostCodeModePinsSkipped => "tool_host_code_mode_pins_skipped",
+            Self::ToolHostDirectFallbackDisabled => "tool_host_direct_fallback_disabled",
+            Self::ToolHostPromptFileOmitted => "tool_host_prompt_file_omitted",
             Self::CodeModeExecDescPlatformDrift => "code_mode_exec_desc_platform_drift",
             Self::CodeModeReplayWallTimeResets => "code_mode_replay_wall_time_resets",
             Self::SubagentsIdBeforePreamble => "subagents_id_before_preamble",
@@ -175,7 +213,9 @@ impl PromptCacheMutation {
             Self::ClaudeOpenAiIndexShiftedMessageId => "claude_openai_index_shifted_message_id",
             Self::ClaudeOpenAiForkChangesCacheKey => "claude_openai_fork_changes_cache_key",
             Self::ClaudeCompactionDropsEffortUpdates => "claude_compaction_drops_effort_updates",
+            Self::ClaudeCompactionDropsSteer => "claude_compaction_drops_steer",
             Self::ClaudeCompactionRewritesCachedMedia => "claude_compaction_rewrites_cached_media",
+            Self::ClaudeCompactionDropsInstructions => "claude_compaction_drops_instructions",
             Self::ClaudeToolSchemaKeysUncanonicalized => "claude_tool_schema_keys_uncanonicalized",
             Self::ClaudeBlobImageSizeUsesUrlLen => "claude_blob_image_size_uses_url_len",
             Self::ClaudeSubscriptionDropsDefaultOneHourCache => {
@@ -183,6 +223,8 @@ impl PromptCacheMutation {
             }
             Self::CodexPromptCacheRetentionDropped => "codex_prompt_cache_retention_dropped",
             Self::CodexPromptCacheTtlDropped => "codex_prompt_cache_ttl_dropped",
+            Self::CodexReasoningSummaryDropped => "codex_reasoning_summary_dropped",
+            Self::CodexReasoningSummaryPartIdDropped => "codex_reasoning_summary_part_id_dropped",
             Self::CodexUnsortedToolSchemaKeys => "codex_unsorted_tool_schema_keys",
             Self::CodexResumedDeltaCleared => "codex_resumed_delta_cleared",
             Self::CodexFactsSessionIdUnrestored => "codex_facts_session_id_unrestored",
@@ -205,6 +247,13 @@ impl PromptCacheMutation {
             Self::CodexStoredWsRenewalDropsContinuation => {
                 "codex_stored_ws_renewal_drops_continuation"
             }
+            Self::CodexToolFileOmitted => "codex_tool_file_omitted",
+            Self::CodexInputFileUngated => "codex_input_file_ungated",
+            Self::CodexAnthropicFileDropped => "codex_anthropic_file_dropped",
+            Self::CodexFileEstimatedByLength => "codex_file_estimated_by_length",
+            Self::CodexRetainedFileUncharged => "codex_retained_file_uncharged",
+            Self::CodexNestedPdfHidden => "codex_nested_pdf_hidden",
+            Self::CodexCompactionUsageDropped => "codex_compaction_usage_dropped",
             Self::AgyResumeRebuildsPrefix => "agy_resume_rebuilds_prefix",
             Self::AgyForkPrefixDiverges => "agy_fork_prefix_diverges",
             Self::AgySubscriptionSessionConstant => "agy_subscription_session_constant",
@@ -230,6 +279,11 @@ impl PromptCacheMutation {
             Self::PiOpenAiFunctionCallOmitsStatus => "pi_openai_function_call_omits_status",
             Self::PiGoogleRawThoughtsEchoed => "pi_google_raw_thoughts_echoed",
             Self::PiGoogleSessionIdOmitted => "pi_google_session_id_omitted",
+            Self::PiPromptFileDropped => "pi_prompt_file_dropped",
+            Self::PiToolFileDropped => "pi_tool_file_dropped",
+            Self::PiGemmaFileSent => "pi_gemma_file_sent",
+            Self::PiGemmaFileEstimated => "pi_gemma_file_estimated",
+            Self::PiFileEstimatedByLength => "pi_file_estimated_by_length",
         }
     }
 
@@ -257,9 +311,19 @@ impl PromptCacheMutation {
                     nanocode_tool_host::sim::Mutation::DirectToolsUnsorted,
                 );
             }
+            Self::ToolHostDirectFallbackDisabled => {
+                nanocode_tool_host::sim::mutate(
+                    nanocode_tool_host::sim::Mutation::DirectFallbackDisabled,
+                );
+            }
             Self::ToolHostCodeModePinsSkipped => {
                 nanocode_tool_host::sim::mutate(
                     nanocode_tool_host::sim::Mutation::CodeModePinsSkipped,
+                );
+            }
+            Self::ToolHostPromptFileOmitted => {
+                nanocode_tool_host::sim::mutate(
+                    nanocode_tool_host::sim::Mutation::PromptFileOmitted,
                 );
             }
             Self::CodeModeExecDescPlatformDrift => {
@@ -335,6 +399,11 @@ impl PromptCacheMutation {
                     nanocode::claude::sim::Mutation::OpenAiForkChangesCacheKey,
                 );
             }
+            Self::ClaudeCompactionDropsSteer => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::CompactionDropsSteer,
+                );
+            }
             Self::ClaudeCompactionDropsEffortUpdates => {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::CompactionDropsEffortUpdates,
@@ -343,6 +412,11 @@ impl PromptCacheMutation {
             Self::ClaudeCompactionRewritesCachedMedia => {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::CompactionRewritesCachedMedia,
+                );
+            }
+            Self::ClaudeCompactionDropsInstructions => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::CompactionDropsInstructions,
                 );
             }
             Self::ClaudeToolSchemaKeysUncanonicalized => {
@@ -368,6 +442,16 @@ impl PromptCacheMutation {
             Self::CodexPromptCacheTtlDropped => {
                 nanocode_backend_codex::client::sim::mutate(
                     nanocode_backend_codex::client::sim::Mutation::PromptCacheTtlDropped,
+                );
+            }
+            Self::CodexReasoningSummaryDropped => {
+                nanocode_backend_codex::client::sim::mutate(
+                    nanocode_backend_codex::client::sim::Mutation::ReasoningSummaryDropped,
+                );
+            }
+            Self::CodexReasoningSummaryPartIdDropped => {
+                nanocode_backend_codex::client::sim::mutate(
+                    nanocode_backend_codex::client::sim::Mutation::ReasoningSummaryPartIdDropped,
                 );
             }
             Self::CodexUnsortedToolSchemaKeys => {
@@ -428,6 +512,41 @@ impl PromptCacheMutation {
             Self::CodexStoredWsRenewalDropsContinuation => {
                 nanocode_backend_codex::client::sim::mutate(
                     nanocode_backend_codex::client::sim::Mutation::StoredWsRenewalDropsContinuation,
+                );
+            }
+            Self::CodexToolFileOmitted => {
+                nanocode_backend_codex::sim::mutate(
+                    nanocode_backend_codex::sim::Mutation::ToolFileOmitted,
+                );
+            }
+            Self::CodexInputFileUngated => {
+                nanocode_backend_codex::sim::mutate(
+                    nanocode_backend_codex::sim::Mutation::InputFileUngated,
+                );
+            }
+            Self::CodexAnthropicFileDropped => {
+                nanocode_backend_codex::client::sim::mutate(
+                    nanocode_backend_codex::client::sim::Mutation::AnthropicFileDropped,
+                );
+            }
+            Self::CodexFileEstimatedByLength => {
+                nanocode_backend_codex::client::sim::mutate(
+                    nanocode_backend_codex::client::sim::Mutation::FileEstimatedByLength,
+                );
+            }
+            Self::CodexRetainedFileUncharged => {
+                nanocode_backend_codex::client::sim::mutate(
+                    nanocode_backend_codex::client::sim::Mutation::RetainedFileUncharged,
+                );
+            }
+            Self::CodexNestedPdfHidden => {
+                nanocode_backend_codex::sim::mutate(
+                    nanocode_backend_codex::sim::Mutation::NestedPdfHidden,
+                );
+            }
+            Self::CodexCompactionUsageDropped => {
+                nanocode_backend_codex::sim::mutate(
+                    nanocode_backend_codex::sim::Mutation::CompactionUsageDropped,
                 );
             }
             Self::AgyResumeRebuildsPrefix => {
@@ -543,6 +662,29 @@ impl PromptCacheMutation {
             Self::PiGoogleSessionIdOmitted => {
                 nanocode_backend_pi::sim::mutate(
                     nanocode_backend_pi::sim::Mutation::GoogleSessionIdOmitted,
+                );
+            }
+            Self::PiPromptFileDropped => {
+                nanocode_backend_pi::sim::mutate(
+                    nanocode_backend_pi::sim::Mutation::PromptFileDropped,
+                );
+            }
+            Self::PiToolFileDropped => {
+                nanocode_backend_pi::sim::mutate(
+                    nanocode_backend_pi::sim::Mutation::ToolFileDropped,
+                );
+            }
+            Self::PiGemmaFileSent => {
+                nanocode_backend_pi::sim::mutate(nanocode_backend_pi::sim::Mutation::GemmaFileSent);
+            }
+            Self::PiGemmaFileEstimated => {
+                nanocode_backend_pi::sim::mutate(
+                    nanocode_backend_pi::sim::Mutation::GemmaFileEstimated,
+                );
+            }
+            Self::PiFileEstimatedByLength => {
+                nanocode_backend_pi::sim::mutate(
+                    nanocode_backend_pi::sim::Mutation::FileEstimatedByLength,
                 );
             }
         }

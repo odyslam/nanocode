@@ -790,12 +790,26 @@ impl LifecycleBackend for Driver {
 
     fn compact(&self) -> BackendFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
-        Box::pin(async move { inner.queue_compaction().await })
+        Box::pin(async move { inner.queue_compaction(None).await })
+    }
+
+    fn compact_with(&self, instructions: String) -> BackendFuture<Result<()>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move { inner.queue_compaction(Some(instructions)).await })
     }
 
     fn side_question(&self, question: String) -> BackendFuture<Result<SideAnswer>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move { inner.side_question(question).await })
+    }
+
+    fn generate_title_with_model(
+        &self,
+        content: String,
+        model: ModelSelection,
+    ) -> BackendFuture<Result<Option<String>>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move { inner.generate_title(content, model).await })
     }
 
     fn transcript(&self) -> BackendFuture<Result<Vec<nanocode_agent_core::input::PromptMessage>>> {

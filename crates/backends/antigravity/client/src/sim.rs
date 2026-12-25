@@ -8,6 +8,16 @@ pub enum Mutation {
     NeonAliasUnresolved,
     SubscriptionSessionConstant,
     GeminiApiSessionIdOmitted,
+    WebSearchUsesAgent,
+    SubscriptionCasDeadlocks,
+    SubscriptionTransientLatched,
+    SubscriptionCancelDeadlocks,
+    SubscriptionCancelDropsRotation,
+    SubscriptionCasDropsRotation,
+    SubscriptionInvalidGrantPremature,
+    SubscriptionReadyInvalidateRace,
+    SubscriptionStaleProject,
+    SubscriptionLoginReloadSkipped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

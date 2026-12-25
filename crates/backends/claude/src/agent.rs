@@ -919,7 +919,7 @@ fn capped_handler(
     })
 }
 
-pub const LATEST_MODEL: &str = "claude-opus-5-5";
+pub const LATEST_MODEL: &str = "claude-opus-5-6";
 
 #[derive(Clone)]
 pub struct Claude {
@@ -963,10 +963,12 @@ fn model_max_tokens(model: &str) -> Option<u32> {
         return Some(128_000);
     }
     match model {
-        "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2" | "claude-mythos-5-2"
-        | "claude-fable-5-1" | "claude-mythos-5-1" | "claude-sonnet-5-5" | "claude-haiku-5-5"
-        | "claude-opus-5" | "claude-sonnet-5" | "claude-opus-4-8" | "claude-opus-4-7"
-        | "claude-opus-4-6" | "claude-sonnet-4-6" => Some(128_000),
+        "claude-opus-5-6" | "claude-sonnet-5-6" | "claude-opus-5-5" | "claude-fable-5-5"
+        | "claude-fable-5-2" | "claude-mythos-5-2" | "claude-fable-5-1" | "claude-mythos-5-1"
+        | "claude-sonnet-5-5" | "claude-haiku-5-5" | "claude-opus-5" | "claude-sonnet-5"
+        | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" | "claude-sonnet-4-6" => {
+            Some(128_000)
+        }
         "claude-haiku-4-5"
         | "claude-haiku-4-5-20251001"
         | "claude-sonnet-4-5"
@@ -1043,10 +1045,10 @@ pub fn default_context_window_tokens(model: &str) -> u64 {
         };
     }
     match model {
-        "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2" | "claude-mythos-5-2"
-        | "claude-fable-5-1" | "claude-mythos-5-1" | "claude-sonnet-5-5" | "claude-haiku-5-5"
-        | "claude-sonnet-5" | "claude-opus-5" | "claude-fable-5" | "claude-mythos-5"
-        | "claude-opus-4-8" | "claude-opus-4-7" => 1_000_000,
+        "claude-opus-5-6" | "claude-sonnet-5-6" | "claude-opus-5-5" | "claude-fable-5-5"
+        | "claude-fable-5-2" | "claude-mythos-5-2" | "claude-fable-5-1" | "claude-mythos-5-1"
+        | "claude-sonnet-5-5" | "claude-haiku-5-5" | "claude-sonnet-5" | "claude-opus-5"
+        | "claude-fable-5" | "claude-mythos-5" | "claude-opus-4-8" | "claude-opus-4-7" => 1_000_000,
         _ => STANDARD_CONTEXT_WINDOW_TOKENS,
     }
 }
@@ -2821,6 +2823,7 @@ fn refusal_fallback(model: &str, details: Option<&Value>) -> Option<&'static str
     }
     let category = details?.get("category")?.as_str()?;
     let fallback = match (model, category) {
+        ("claude-opus-5-6" | "claude-sonnet-5-6", _) => return None,
         ("claude-opus-5-5", "bio" | "frontier_llm") => "claude-opus-5",
         ("claude-opus-5-5" | "claude-opus-5", "cyber") => "claude-opus-4-8",
         ("claude-sonnet-5-5", "cyber" | "frontier_llm") => "claude-sonnet-5",
@@ -2840,7 +2843,9 @@ fn recovery_thinking(model: &str) -> RecoveryThinking {
     {
         Some(nanocode_agent_core::ClaudeModel::Sonnet55) => RecoveryThinking::BetweenTools,
         Some(
-            nanocode_agent_core::ClaudeModel::Opus55
+            nanocode_agent_core::ClaudeModel::Opus56
+            | nanocode_agent_core::ClaudeModel::Sonnet56
+            | nanocode_agent_core::ClaudeModel::Opus55
             | nanocode_agent_core::ClaudeModel::Fable55
             | nanocode_agent_core::ClaudeModel::Fable52
             | nanocode_agent_core::ClaudeModel::Mythos52
@@ -5301,10 +5306,10 @@ impl State {
     }
 }
 #[derive(Clone, Copy)]
-enum CompactionMode {
+enum CompactionMode<'a> {
     Automatic,
     ContextRecovery,
-    Manual,
+    Manual(Option<&'a str>),
 }
 
 #[derive(Default)]
@@ -6467,7 +6472,7 @@ impl State {
         &'a self,
         events: &'a AgentEventPublisher,
         after_model_call_index: u32,
-        compaction: (&'a mut Conversation, &'a Cancellation, CompactionMode),
+        compaction: (&'a mut Conversation, &'a Cancellation, CompactionMode<'a>),
         cursor: &'a Cursor,
         step: &'a str,
     ) -> AgentFuture<'a, Result<Usage>> {
@@ -6484,7 +6489,7 @@ impl State {
         &self,
         events: &AgentEventPublisher,
         after_model_call_index: u32,
-        compaction: (&mut Conversation, &Cancellation, CompactionMode),
+        compaction: (&mut Conversation, &Cancellation, CompactionMode<'_>),
         cursor: &Cursor,
         step: &str,
     ) -> Result<Usage> {
@@ -6544,6 +6549,8 @@ impl State {
             self.model().as_str(),
             "claude-opus-4-6"
                 | "claude-sonnet-4-6"
+                | "claude-opus-5-6"
+                | "claude-sonnet-5-6"
                 | "claude-opus-5-5"
                 | "claude-sonnet-5-5"
                 | "claude-haiku-5-5"
@@ -6630,6 +6637,8 @@ impl State {
                 Some(
                     nanocode_agent_core::ClaudeModel::Opus46
                         | nanocode_agent_core::ClaudeModel::Sonnet46
+                        | nanocode_agent_core::ClaudeModel::Opus56
+                        | nanocode_agent_core::ClaudeModel::Sonnet56
                         | nanocode_agent_core::ClaudeModel::Opus55
                         | nanocode_agent_core::ClaudeModel::Sonnet55
                         | nanocode_agent_core::ClaudeModel::Haiku55
@@ -7550,7 +7559,7 @@ impl State {
         &self,
         context: &mut Conversation,
         cancel: &Cancellation,
-        mode: CompactionMode,
+        mode: CompactionMode<'_>,
         cursor: &Cursor,
         step: &str,
     ) -> Result<Usage> {
@@ -7560,7 +7569,7 @@ impl State {
             trigger: match mode {
                 CompactionMode::Automatic => "auto",
                 CompactionMode::ContextRecovery => "context_recovery",
-                CompactionMode::Manual => "manual",
+                CompactionMode::Manual(_) => "manual",
             },
             step,
             active_context_tokens: context.active_context_tokens,
@@ -7585,7 +7594,7 @@ impl State {
         &'a self,
         context: &'a mut Conversation,
         cancel: &'a Cancellation,
-        mode: CompactionMode,
+        mode: CompactionMode<'a>,
         cursor: &'a Cursor,
         step: &'a str,
     ) -> AgentFuture<'a, Result<Usage>> {
@@ -7603,9 +7612,13 @@ impl State {
         cursor: &Cursor,
         step: &str,
         template: &MessagesRequest,
+        instructions: Option<&str>,
     ) -> Result<Option<(crate::MessageResponse, ContentBlock)>> {
         let mut template = template.clone();
-        template.compaction = Some(json!({"type":"summarize"}));
+        template.compaction = Some(match instructions {
+            Some(instructions) => json!({"type":"summarize","instructions":instructions}),
+            None => json!({"type":"summarize"}),
+        });
         template.context_management = None;
         let step = format!("{step}-server");
         let outcome = self
@@ -7779,6 +7792,29 @@ impl State {
             .store_prompt(&mut prompt.instruction)
             .await
             .map_err(crate::durability_rt::agent_store_error)
+    }
+
+    async fn steer_identities(&self, prompt: &Prompt) -> Result<(String, String)> {
+        let identity = serde_json::to_string(prompt).map_err(provider_error)?;
+        let frozen = if matches!(
+            prompt.instruction,
+            nanocode_agent_core::input::PromptInput::Content(_)
+        ) {
+            match crate::prompt::freeze(
+                prompt.clone(),
+                crate::prompt::ImageResolution::of(&self.model()),
+                &self.images,
+            )
+            .await
+            {
+                Ok(frozen) => serde_json::to_string(&frozen).map_err(provider_error)?,
+                Err(NanocodeError::InvalidRequest(_)) => identity.clone(),
+                Err(error) => return Err(error),
+            }
+        } else {
+            identity.clone()
+        };
+        Ok((identity, frozen))
     }
 
     async fn accept_steer(
@@ -8263,6 +8299,16 @@ impl LifecycleBackend for Driver {
         Ok(serde_json::json!({ "prompt": prompt }))
     }
 
+    fn recordable_prompt(&self, mut prompt: Prompt) -> BackendFuture<Prompt> {
+        let resolution = crate::prompt::ImageResolution::of(&self.state.model());
+        Box::pin(async move {
+            if !crate::sim::mutated(crate::sim::Mutation::PromptImageUnbounded) {
+                crate::prompt::bound_images(&mut prompt, resolution).await;
+            }
+            prompt
+        })
+    }
+
     fn harness_family(&self) -> HarnessFamily {
         HarnessFamily::Claude
     }
@@ -8434,9 +8480,8 @@ impl LifecycleBackend for Driver {
                 return Ok(SteerReceiptStatus::Unknown);
             };
             state.store_prompt_images(&mut prompt).await?;
-            policy
-                .steer_receipt(id, serde_json::to_string(&prompt).map_err(provider_error)?)
-                .await
+            let (identity, frozen) = state.steer_identities(&prompt).await?;
+            policy.steer_receipt(id, identity, frozen).await
         })
     }
     fn withdraw_steer(&self, key: BackendTurnKey, id: String) -> BackendFuture<Result<bool>> {
@@ -8558,7 +8603,10 @@ impl LifecycleBackend for Driver {
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
-        driver::compact(self)
+        driver::compact(self, None)
+    }
+    fn compact_with(&self, instructions: String) -> BackendFuture<Result<()>> {
+        driver::compact(self, Some(instructions))
     }
     fn append_developer_message(&self, text: String) -> BackendFuture<Result<AgentSessionContext>> {
         let state = self.state.clone();
@@ -8598,8 +8646,19 @@ impl LifecycleBackend for Driver {
         Box::pin(async move { state.side_question(question).await })
     }
     fn generate_title(&self, prompt: String) -> BackendFuture<Result<Option<String>>> {
+        self.generate_title_with_model(
+            prompt,
+            nanocode_agent_core::ModelSelection::Claude(nanocode_agent_core::ClaudeModel::Haiku45),
+        )
+    }
+
+    fn generate_title_with_model(
+        &self,
+        content: String,
+        model: nanocode_agent_core::ModelSelection,
+    ) -> BackendFuture<Result<Option<String>>> {
         let state = self.state.clone();
-        Box::pin(async move { state.generate_title(prompt).await })
+        Box::pin(async move { state.generate_title(content, model).await })
     }
     fn transcript(&self) -> BackendFuture<Result<Vec<nanocode_agent_core::input::PromptMessage>>> {
         let state = self.state.clone();
@@ -9150,6 +9209,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
 
     let cold_max_thinking_wire_ok = ["claude-opus-5-5", "claude-sonnet-5-5"]
         .iter()
+        .chain(["claude-opus-5-6", "claude-sonnet-5-6"].iter())
         .all(|model| {
             let Ok(builder) = ClaudeBuilder::new(Claude::new(client.clone(), *model))
                 .headless(true)
@@ -9192,7 +9252,13 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
                             && b.contains("interleaved-thinking-2025-05-14")
                     })
             }) == Some(true);
-            thinking_ok && effort_ok && beta_ok
+            let recovery_ok = match *model {
+                "claude-sonnet-5-5" => {
+                    matches!(recovery_thinking(model), RecoveryThinking::BetweenTools)
+                }
+                _ => matches!(recovery_thinking(model), RecoveryThinking::AdaptiveLow),
+            };
+            thinking_ok && effort_ok && beta_ok && recovery_ok && state.run_labels().0 == "adaptive"
         });
 
     let code_mode_docs_read_image = include_str!("../prompts/code_mode.md")
@@ -9275,6 +9341,8 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         [false, true].into_iter().all(|codesign| {
             [false, true].into_iter().all(|headless| {
                 [
+                    "claude-opus-5-6",
+                    "claude-sonnet-5-6",
                     "claude-opus-5-5",
                     "claude-fable-5-2",
                     "claude-sonnet-5-5",

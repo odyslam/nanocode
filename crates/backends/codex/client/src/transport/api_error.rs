@@ -18,7 +18,7 @@ pub(super) fn retryable_api_error_received(
     let code = event.code();
     let discriminator = code.or_else(|| error.and_then(|error| error.kind.as_deref()));
 
-    if event.is_terminal() {
+    if event.is_terminal() || event.should_retry() == Some(false) {
         return None;
     }
     if event.event_type.as_deref() == Some("response.incomplete")
@@ -31,6 +31,17 @@ pub(super) fn retryable_api_error_received(
         }
         return Some(("incomplete_max_output_tokens", None));
     }
+    let server_delay = error
+        .and_then(|error| error.retry_after)
+        .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
+        .and_then(|delay| RetryAfter::from_delay_received(delay, received))
+        .or_else(|| retry_after_header(&event.headers, received))
+        .or_else(|| {
+            error
+                .and_then(|error| error.message.as_deref())
+                .and_then(parse_try_again_delay)
+                .and_then(|delay| RetryAfter::from_delay_received(delay, received))
+        });
     let class = match (event.event_type.as_deref(), discriminator) {
         (Some("response.incomplete"), _) => "api_incomplete",
         (_, Some("server_is_overloaded" | "slow_down" | "policy_capacity_unavailable")) => {
@@ -43,29 +54,53 @@ pub(super) fn retryable_api_error_received(
             "api_rate_limit"
         }
         (_, Some("server_error" | "websocket_connection_limit_reached")) => "api_server",
-        (Some("error"), _) if event.status.is_some_and(retry::retryable_status) => {
+        (Some("error" | "response.failed"), _)
+            if event.status.is_some_and(retry::retryable_status) =>
+        {
             match event.status {
                 Some(429) => "api_rate_limit",
                 Some(500..=599) => "api_server",
                 _ => "api_error",
             }
         }
-        (Some("response.failed"), _) => "api_failed",
+        (Some("response.failed" | "error"), _)
+            if event.should_retry() == Some(true) || server_delay.is_some() =>
+        {
+            "api_failed"
+        }
         _ => return None,
     };
-
-    let server_delay = error
-        .and_then(|error| error.retry_after)
-        .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
-        .and_then(|delay| RetryAfter::from_delay_received(delay, received))
-        .or_else(|| retry_after_header(&event.headers, received))
-        .or_else(|| {
-            error
-                .and_then(|error| error.message.as_deref())
-                .and_then(parse_try_again_delay)
-                .and_then(|delay| RetryAfter::from_delay_received(delay, received))
-        });
     Some((class, server_delay))
+}
+
+pub(super) fn api_error_is_response_failure(event: &str) -> bool {
+    serde_json::from_str::<ApiErrorEnvelope>(event)
+        .ok()
+        .is_some_and(|event| {
+            matches!(
+                event.event_type.as_deref(),
+                Some("response.failed" | "error")
+            )
+        })
+}
+
+pub(super) fn api_error_code_message(event: &str) -> Option<(String, String)> {
+    let event: ApiErrorEnvelope = serde_json::from_str(event).ok()?;
+    let code = event
+        .error()
+        .and_then(|error| error.code.as_deref())
+        .or(event.code.as_deref())?
+        .to_owned();
+    let message = event
+        .error()
+        .and_then(|error| error.message.as_deref())
+        .or(event.detail.as_deref())?
+        .to_owned();
+    Some((code, message))
+}
+
+pub(super) fn api_error_status(event: &str) -> Option<u16> {
+    serde_json::from_str::<ApiErrorEnvelope>(event).ok()?.status
 }
 
 pub(super) fn api_error_has_code(event: &str, expected: &str) -> bool {
@@ -262,6 +297,21 @@ struct ApiErrorEnvelope {
 }
 
 impl ApiErrorEnvelope {
+    fn should_retry(&self) -> Option<bool> {
+        self.headers.iter().find_map(|(name, value)| {
+            if !name.eq_ignore_ascii_case("x-should-retry") {
+                return None;
+            }
+            match value {
+                RetryAfterValue::String(value) if value.eq_ignore_ascii_case("true") => Some(true),
+                RetryAfterValue::String(value) if value.eq_ignore_ascii_case("false") => {
+                    Some(false)
+                }
+                _ => None,
+            }
+        })
+    }
+
     fn is_terminal(&self) -> bool {
         self.is_content_filter()
             || [self.code.as_deref(), self.event_type.as_deref()]

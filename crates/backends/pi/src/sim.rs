@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 #[repr(u8)]
 pub enum Mutation {
     None,
+    ConfiguredProvidersMissing,
     CancelAdmissionCorruptsState,
     ResumeRebuildsPrefix,
     GoogleAliasStripsThoughtSignature,
@@ -19,6 +20,11 @@ pub enum Mutation {
     OpenAiFunctionCallOmitsStatus,
     GoogleRawThoughtsEchoed,
     GoogleSessionIdOmitted,
+    PromptFileDropped,
+    ToolFileDropped,
+    GemmaFileSent,
+    GemmaFileEstimated,
+    FileEstimatedByLength,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

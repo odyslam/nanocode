@@ -50,6 +50,7 @@ pub struct Cells {
     unverified: BTreeSet<(String, u32)>,
     forgotten: BTreeMap<u64, Refs>,
     fresh: bool,
+    pristine: bool,
     pages: pages::Pages,
 }
 
@@ -667,6 +668,7 @@ async fn read<S: GateStore + ?Sized>(
         Some(body) => Cells::decode(&body)?,
         None => Cells {
             fresh: stored.is_none(),
+            pristine: stored.is_none(),
             ..Cells::default()
         },
     };
@@ -766,6 +768,7 @@ async fn persist<S: GateStore + ?Sized>(
         }
     }
     if wrote_journals {
+        cells.pristine = false;
         cells.forgotten.clear();
     }
     cells.hold();
@@ -774,6 +777,15 @@ async fn persist<S: GateStore + ?Sized>(
 
 #[cfg(not(nanocode_gates_only))]
 impl CellJournalSink for GateCells {
+    fn load_for_recovery(
+        &self,
+        session_id: &str,
+    ) -> HostFuture<'static, Result<(Vec<CellJournal>, bool), String>> {
+        self.with(session_id, |cells| {
+            Ok(((cells.journals(), cells.pristine), Write::None))
+        })
+    }
+
     fn save(&self, update: CellJournalUpdate) -> HostFuture<'static, Result<(), String>> {
         let session_id = update.session_id.clone();
         self.with(&session_id, move |cells| {

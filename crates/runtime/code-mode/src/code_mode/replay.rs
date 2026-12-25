@@ -18,6 +18,8 @@ use nanocode_tool_contracts::CellGate;
 
 pub const CELL_JOURNAL_VERSION: u32 = 1;
 
+pub const CELL_JOURNAL_DROPPED: u32 = 0;
+
 pub(super) const UNKNOWN_OUTCOME: &str = "This nested call was running when its cell moved to another host; its outcome is unknown. Do not assume it did not run or automatically repeat it.";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -115,12 +117,30 @@ pub struct CellJournalUpdate {
 }
 
 pub trait CellJournalSink: Send + Sync + 'static {
+    fn retains_all_dispatched_calls(&self) -> bool {
+        false
+    }
+
     fn save(&self, update: CellJournalUpdate) -> HostFuture<'static, Result<(), String>>;
 
     fn forget(&self, session_id: &str, cell_id: u64) -> HostFuture<'static, ()>;
 
     fn load(&self, _session_id: &str) -> HostFuture<'static, Result<Vec<CellJournal>, String>> {
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async {
+            if crate::sim::mutated(crate::sim::Mutation::WriteOnlySinkClaimsEmpty) {
+                return Ok(Vec::new());
+            }
+            Err("cell journal sink does not support listing".to_owned())
+        })
+    }
+
+    fn load_for_recovery(
+        &self,
+        session_id: &str,
+    ) -> HostFuture<'static, Result<(Vec<CellJournal>, bool), String>> {
+        let complete = self.retains_all_dispatched_calls();
+        let loading = self.load(session_id);
+        Box::pin(async move { loading.await.map(|cells| (cells, complete)) })
     }
 
     fn load_cell(
@@ -153,7 +173,28 @@ pub trait CellJournalSink: Send + Sync + 'static {
     }
 }
 
+impl CellJournalHeader {
+    #[must_use]
+    pub const fn is_dropped(&self) -> bool {
+        self.version == CELL_JOURNAL_DROPPED
+    }
+}
+
+impl CellJournalUpdate {
+    #[must_use]
+    pub fn is_dropped(&self) -> bool {
+        self.header
+            .as_ref()
+            .is_some_and(CellJournalHeader::is_dropped)
+    }
+}
+
 impl CellJournal {
+    #[must_use]
+    pub const fn is_dropped(&self) -> bool {
+        self.version == CELL_JOURNAL_DROPPED
+    }
+
     #[must_use]
     pub fn fold(updates: impl IntoIterator<Item = CellJournalUpdate>) -> Option<Self> {
         let mut updates = updates.into_iter().collect::<Vec<_>>();
@@ -183,6 +224,10 @@ impl CellJournal {
             finished: false,
             unloaded: false,
         };
+        if journal.is_dropped() && !crate::sim::mutated(crate::sim::Mutation::DroppedFoldsSuffix) {
+            journal.observer_call_id = first.observer_call_id;
+            return Some(journal);
+        }
         let mut calls = BTreeMap::new();
         let mut seq = first.seq;
         for update in std::iter::once(first).chain(updates) {
@@ -210,7 +255,12 @@ impl CellJournal {
             journal.content_returned = journal.content_returned.max(update.content_returned);
             journal.finished |= update.finished;
         }
-        let delivered = journal
+        journal.calls = journal.undelivered(calls);
+        Some(journal)
+    }
+
+    fn undelivered(&self, mut calls: BTreeMap<u64, Arc<JournaledCall>>) -> Vec<JournaledCall> {
+        let delivered = self
             .entries
             .iter()
             .filter_map(|entry| match entry {
@@ -218,7 +268,7 @@ impl CellJournal {
                 _ => None,
             })
             .collect::<HashSet<_>>();
-        for entry in &journal.entries {
+        for entry in &self.entries {
             if let JournalEntry::Call {
                 id,
                 name,
@@ -230,7 +280,7 @@ impl CellJournal {
                 calls.entry(*id).or_insert_with(|| {
                     Arc::new(JournaledCall {
                         id: *id,
-                        call_id: format!("{}/code-{id}", journal.origin_call_id),
+                        call_id: format!("{}/code-{id}", self.origin_call_id),
                         name: name.clone(),
                         input: input.clone(),
                         host: *host,
@@ -239,12 +289,11 @@ impl CellJournal {
                 });
             }
         }
-        journal.calls = calls
+        calls
             .into_values()
             .filter(|call| !delivered.contains(&call.id))
             .map(Arc::unwrap_or_clone)
-            .collect();
-        Some(journal)
+            .collect()
     }
 
     fn held_bytes(&self) -> usize {
@@ -316,9 +365,11 @@ struct Journals {
     pending: Atom<HashMap<String, RestoreGate>>,
     finished: Atom<Vec<RetiredCell>>,
     dormant: Atom<Vec<(Arc<CellJournal>, Arc<Restored>)>>,
+    loading: Atom<nanocode_sync::OrdMap<String, watch::Sender<bool>>>,
     loaded: Atom<Set<String>>,
     listed: Atom<Set<String>>,
     calls: Atom<Set<(String, String)>>,
+    next_cells: Atom<nanocode_sync::OrdMap<String, u64>>,
     preempted: Atom<Set<String>>,
     stored: Atom<HashMap<String, HashMap<String, Arc<RawValue>>>>,
     saving_stored: Arc<OnceCell<StoredJobs>>,
@@ -330,6 +381,33 @@ pub(super) struct Persistence {
     saving: OnceCell<SavingJobs>,
     saving_stored: Arc<OnceCell<StoredJobs>>,
     queued: Inbox<Arc<JournaledCall>>,
+    origin: Origin,
+    journals: CellJournals,
+}
+
+#[derive(Clone, Copy)]
+enum Origin {
+    Fresh,
+    Restored,
+    Finished,
+}
+
+struct Loading {
+    journals: CellJournals,
+    session_id: String,
+}
+
+impl Drop for Loading {
+    fn drop(&mut self) {
+        let done = self
+            .journals
+            .0
+            .loading
+            .update(|loading| loading.remove(self.session_id.as_str()));
+        if let Some(done) = done {
+            done.send_replace(true);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -366,6 +444,7 @@ enum SavingJob {
         started: Vec<(u64, u8)>,
     },
     Finish(Arc<CellRecord>),
+    Drop(Arc<CellRecord>),
     Stop,
 }
 
@@ -382,11 +461,15 @@ type StoredJob = (
 type StoredJobs = mpsc::UnboundedSender<StoredJob>;
 
 impl Persistence {
+    const fn restored(&self) -> bool {
+        !matches!(self.origin, Origin::Fresh)
+    }
+
     fn jobs(&self) -> std::io::Result<&SavingJobs> {
         if let Some(jobs) = self.saving.get() {
             return Ok(jobs);
         }
-        let _ = self.saving.set(start_saving()?);
+        let _ = self.saving.set(start_saving(self.origin)?);
         Ok(self
             .saving
             .get()
@@ -409,10 +492,6 @@ impl Persistence {
             .map_err(|_| std::io::Error::other(SAVING_STOPPED))
     }
 
-    async fn stop(&self) -> std::io::Result<()> {
-        self.save(SavingJob::Stop).await.map(drop)
-    }
-
     async fn save_stored(
         &self,
         record: Arc<CellRecord>,
@@ -430,20 +509,25 @@ impl Persistence {
     }
 }
 
-fn start_saving() -> std::io::Result<SavingJobs> {
+fn start_saving(origin: Origin) -> std::io::Result<SavingJobs> {
     let (jobs, mut received) =
         mpsc::unbounded_channel::<(SavingJob, Option<oneshot::Sender<Saved>>)>();
     super::spawn_owner(async move {
-        let mut saving = Saving::Unsaved;
+        let mut saving = match origin {
+            Origin::Fresh | Origin::Restored => Saving::Unsaved,
+            Origin::Finished => Saving::Stopped,
+        };
         while let Some((job, reply)) = received.recv().await {
             let saving = &mut saving;
             let work = async move {
                 match job {
-                    SavingJob::Persist { record, started } => {
-                        record.save(saving, &started).await
-                    }
+                    SavingJob::Persist { record, started } => record.save(saving, &started).await,
                     SavingJob::Finish(record) => {
                         record.save_finished(saving).await;
+                        Ok(())
+                    }
+                    SavingJob::Drop(record) => {
+                        record.discard(saving).await;
                         Ok(())
                     }
                     SavingJob::Stop => {
@@ -482,8 +566,49 @@ enum Saving {
         observer_since_ms: Option<u64>,
         content_returned: u64,
     },
+    Dropped {
+        observer_call_id: Option<String>,
+    },
+    Unmarked,
     Stopped,
-    Failed,
+    Failed {
+        observer_call_id: Option<String>,
+    },
+}
+
+struct Observed {
+    call_id: Option<String>,
+    yield_ms: Option<u64>,
+    since_ms: Option<u64>,
+    content_returned: u64,
+}
+
+fn changed_marks(
+    saving: &Saving,
+    entries: &[JournalEntry],
+    observed: &Observed,
+    calls: &[Arc<JournaledCall>],
+) -> Option<nanocode_sync::OrdMap<u64, u8>> {
+    let Saving::Saved {
+        calls: saved,
+        observer_call_id,
+        observer_yield_ms,
+        observer_since_ms,
+        content_returned,
+        ..
+    } = saving
+    else {
+        return Some(nanocode_sync::OrdMap::new());
+    };
+    let unchanged = entries.is_empty()
+        && *observer_call_id == observed.call_id
+        && *observer_yield_ms == observed.yield_ms
+        && *observer_since_ms == observed.since_ms
+        && *content_returned == observed.content_returned
+        && calls
+            .iter()
+            .all(|call| saved.get(&call.id) == Some(&call_mark(&call.state)));
+    (!unchanged).then(|| saved.clone())
 }
 
 const fn call_mark(state: &JournaledCallState) -> u8 {
@@ -637,11 +762,69 @@ impl CellJournals {
             saving: OnceCell::new(),
             saving_stored: Arc::clone(&self.0.saving_stored),
             queued: Inbox::default(),
+            origin: Origin::Fresh,
+            journals: self.clone(),
         })
     }
 
+    pub(super) fn restored_persistence(&self, finished: bool) -> Option<Persistence> {
+        let origin = if finished {
+            Origin::Finished
+        } else {
+            Origin::Restored
+        };
+        self.persistence().map(|persistence| Persistence {
+            origin,
+            ..persistence
+        })
+    }
+
+    fn seen(&self, session_id: &str, cell_id: u64) {
+        let next = cell_id.saturating_add(1);
+        self.0.next_cells.update(|cells| {
+            if cells.get(session_id).is_none_or(|known| *known < next) {
+                cells.insert(session_id.to_owned(), next);
+            }
+        });
+    }
+
+    pub(super) fn reserve_cell_id(&self, session_id: &str, floor: u64) -> u64 {
+        self.0.next_cells.update(|cells| {
+            let cell_id = cells.get(session_id).copied().unwrap_or(0).max(floor);
+            cells.insert(session_id.to_owned(), cell_id.saturating_add(1));
+            cell_id
+        })
+    }
+
+    pub(super) fn retire_dropped(&self, journal: &CellJournal) {
+        let Some(sink) = &self.0.sink else {
+            return;
+        };
+        self.retire(&RetiredCell {
+            session_id: journal.session_id.clone(),
+            cell_id: journal.cell_id,
+            sink: Arc::clone(sink),
+            saving: None,
+        });
+    }
+
+    fn retire(&self, retired: &RetiredCell) {
+        self.0.finished.update(|finished| {
+            let known = finished.iter().any(|cell| {
+                cell.cell_id == retired.cell_id && cell.session_id == retired.session_id
+            });
+            if !known {
+                finished.push(retired.clone());
+            }
+        });
+    }
+
     pub(super) async fn finished(&self, record: &Arc<CellRecord>) {
-        record.update(|status| status.life = CellLife::Retired);
+        let replaying = record.update(|status| {
+            let replaying = status.life.replaying();
+            status.life = CellLife::Retired;
+            replaying
+        });
         let Some(persistence) = record.persistence.as_ref().filter(|_| !record.ungated()) else {
             return;
         };
@@ -654,10 +837,8 @@ impl CellJournals {
         if crate::sim::mutated(crate::sim::Mutation::FinishedKeepsCell) {
             std::mem::forget(Arc::clone(record));
         }
-        self.0
-            .finished
-            .update(|finished| finished.push(retired.clone()));
-        record.mark_finished().await;
+        self.retire(&retired);
+        record.mark_finished(replaying).await;
     }
 
     pub(super) async fn release_finished(&self, session_id: &str) {
@@ -676,43 +857,86 @@ impl CellJournals {
         }
     }
 
-    pub(super) async fn forget_finished(&self, session_id: &str) {
-        let released = self.0.finished.update(|finished| {
+    fn take_finished(&self, session_id: &str) -> Vec<RetiredCell> {
+        self.0.finished.update(|finished| {
             let (released, kept): (Vec<_>, Vec<_>) = std::mem::take(finished)
                 .into_iter()
                 .partition(|record| record.session_id == session_id);
             *finished = kept;
             released
-        });
-        for record in released {
-            record.forget_now().await;
-        }
+        })
+    }
+
+    pub(super) fn forget_finished(&self, session_id: &str) -> HostFuture<'static, ()> {
+        let late = crate::sim::mutated(crate::sim::Mutation::BeginTurnDrainsLate);
+        let taken = (!late).then(|| self.take_finished(session_id));
+        let journals = self.clone();
+        let session_id = session_id.to_owned();
+        Box::pin(async move {
+            let retired = taken.unwrap_or_else(|| journals.take_finished(&session_id));
+            for cell in retired {
+                cell.forget_now().await;
+            }
+        })
     }
 
     pub(super) async fn load(&self, session_id: &str) {
         let Some(sink) = &self.0.sink else {
             return;
         };
-        let first = self
-            .0
-            .loaded
-            .update(|loaded| loaded.insert(session_id.to_owned()));
-        if !first {
-            return;
-        }
-        match sink.load(session_id).await {
-            Ok(cells) => {
-                self.0.calls.update(|calls| {
-                    for cell in &cells {
-                        calls.insert((cell.session_id.clone(), cell.origin_call_id.clone()));
-                        if let Some(observer) = &cell.observer_call_id {
-                            calls.insert((cell.session_id.clone(), observer.clone()));
-                        }
+        while !self.0.loaded.read(|loaded| loaded.contains(session_id)) {
+            match self.loading(session_id) {
+                Ok(loading) => {
+                    if !self.0.loaded.read(|loaded| loaded.contains(session_id)) {
+                        self.load_now(sink, session_id).await;
+                        self.0
+                            .loaded
+                            .update(|loaded| loaded.insert(session_id.to_owned()));
                     }
-                });
-                self.0
-                    .listed
-                    .update(|listed| listed.insert(session_id.to_owned()));
+                    drop(loading);
+                }
+                Err(_) if crate::sim::mutated(crate::sim::Mutation::ConcurrentLoadSkipsWait) => {
+                    return;
+                }
+                Err(mut loaded) => drop(loaded.wait_for(|loaded| *loaded).await),
+            }
+        }
+    }
+
+    fn loading(&self, session_id: &str) -> Result<Loading, watch::Receiver<bool>> {
+        let done = watch::channel(false).0;
+        let loader = self.0.loading.update(|loading| {
+            let loader = loading.get(session_id).cloned();
+            if loader.is_none() {
+                loading.insert(session_id.to_owned(), done.clone());
+            }
+            loader
+        });
+        match loader {
+            Some(loader) => Err(loader.subscribe()),
+            None => Ok(Loading {
+                journals: self.clone(),
+                session_id: session_id.to_owned(),
+            }),
+        }
+    }
+
+    async fn load_now(&self, sink: &Arc<dyn CellJournalSink>, session_id: &str) {
+        match sink.load_for_recovery(session_id).await {
+            Ok((cells, complete)) => {
+                if complete {
+                    self.0.calls.update(|calls| {
+                        for cell in &cells {
+                            calls.insert((cell.session_id.clone(), cell.origin_call_id.clone()));
+                            if let Some(observer) = &cell.observer_call_id {
+                                calls.insert((cell.session_id.clone(), observer.clone()));
+                            }
+                        }
+                    });
+                    self.0
+                        .listed
+                        .update(|listed| listed.insert(session_id.to_owned()));
+                }
                 self.restore(session_id, cells, None, HashMap::new());
             }
             Err(error) => nanocode_trace::warn!(
@@ -823,9 +1047,18 @@ impl CellJournals {
     }
 
     pub(super) fn register(&self, record: &Arc<CellRecord>) {
-        self.0.calls.update(|calls| {
-            calls.insert((record.session_id.clone(), record.origin_call_id.clone()))
-        });
+        if self
+            .0
+            .sink
+            .as_ref()
+            .is_some_and(|sink| sink.retains_all_dispatched_calls())
+        {
+            self.0.calls.update(|calls| {
+                calls.insert((record.session_id.clone(), record.origin_call_id.clone()))
+            });
+        } else {
+            self.0.listed.update(|listed| listed.remove(&record.session_id));
+        }
         let record = Arc::downgrade(record);
         self.0.cells.update(|cells| {
             cells.retain(|cell| cell.strong_count() > 0);
@@ -941,6 +1174,9 @@ impl CellJournals {
         if cells.is_empty() {
             return;
         }
+        for journal in &cells {
+            self.seen(&journal.session_id, journal.cell_id);
+        }
         let restored = Arc::new(Restored {
             cells,
             fallback,
@@ -956,6 +1192,9 @@ impl CellJournals {
             .into_iter()
             .filter(|(_, cells)| !cells.is_empty())
             .map(|(session_id, cells)| {
+                for journal in &cells {
+                    self.seen(&journal.session_id, journal.cell_id);
+                }
                 let restored = Restored {
                     cells,
                     fallback: None,
@@ -1372,6 +1611,86 @@ impl CellRecord {
         unsaved(self.cell_id, error);
     }
 
+    fn observer(&self) -> Option<String> {
+        self.status(|status| status.observer_call_id.clone())
+    }
+
+    fn observed(&self) -> Observed {
+        self.status(|status| Observed {
+            call_id: status.observer_call_id.clone(),
+            yield_ms: status.observer_yield_ms,
+            since_ms: status.observer_since_ms,
+            content_returned: status.content_returned,
+        })
+    }
+
+    pub(super) fn register_observer(&self) {
+        let Some(persistence) = &self.persistence else {
+            return;
+        };
+        if let Some(observer) = self.observer() {
+            persistence
+                .journals
+                .0
+                .calls
+                .update(|calls| calls.insert((self.session_id.clone(), observer.clone())));
+        }
+    }
+
+    fn header(&self) -> CellJournalHeader {
+        CellJournalHeader {
+            version: CELL_JOURNAL_VERSION,
+            origin_call_id: self.origin_call_id.clone(),
+            script: self.script.clone(),
+            tools: journal_tools(&self.tools),
+            stored: self.stored_json(),
+            started_at_ms: self.started_at_ms,
+            prelude: self.prelude,
+            yield_time_ms: self.yield_time_ms,
+            max_output_tokens: self.max_output_tokens,
+        }
+    }
+
+    fn dropped_update(&self, observer_call_id: Option<String>) -> CellJournalUpdate {
+        CellJournalUpdate {
+            session_id: self.session_id.clone(),
+            cell_id: self.cell_id,
+            seq: 0,
+            header: Some(CellJournalHeader {
+                version: CELL_JOURNAL_DROPPED,
+                origin_call_id: self.origin_call_id.clone(),
+                script: String::new(),
+                tools: Arc::from([]),
+                stored: BTreeMap::new(),
+                started_at_ms: None,
+                prelude: false,
+                yield_time_ms: 0,
+                max_output_tokens: None,
+            }),
+            entries_from: 0,
+            entries: Vec::new(),
+            calls: Vec::new(),
+            observer_call_id,
+            observer_yield_ms: None,
+            observer_since_ms: None,
+            content_returned: 0,
+            finished: false,
+        }
+    }
+
+    async fn mark(&self, observer_call_id: Option<String>) -> Saved {
+        let Some(persistence) = &self.persistence else {
+            return Ok(());
+        };
+        let mut update = self.dropped_update(observer_call_id);
+        if crate::sim::mutated(crate::sim::Mutation::DroppedReplayable)
+            && let Some(header) = &mut update.header
+        {
+            header.version = CELL_JOURNAL_VERSION;
+        }
+        persistence.sink.save(update).await
+    }
+
     async fn save(&self, saving: &mut Saving, started: &[(u64, u8)]) -> Saved {
         let Some(persistence) = &self.persistence else {
             return Ok(());
@@ -1387,7 +1706,32 @@ impl CellRecord {
         {
             return Ok(());
         }
-        let mut latest = match &*saving {
+        if self.status(|status| status.life.replaying()) {
+            return Ok(());
+        }
+        let calls = self.queued(persistence, saving);
+        match &*saving {
+            Saving::Stopped if crate::sim::mutated(crate::sim::Mutation::StoppedSaveAllowsCall) => {
+                return Ok(());
+            }
+            Saving::Stopped => return Err(SAVING_STOPPED.to_owned()),
+            Saving::Failed { observer_call_id } if *observer_call_id == self.observer() => {
+                return Err(SAVE_FAILED.to_owned());
+            }
+            Saving::Failed { .. } | Saving::Unmarked => return self.remark(saving).await,
+            Saving::Dropped { observer_call_id } => {
+                if *observer_call_id == self.observer() {
+                    return Ok(());
+                }
+                return self.drop_journal(saving).await;
+            }
+            Saving::Unsaved | Saving::Saved { .. } => {}
+        }
+        self.save_update(persistence, saving, calls).await
+    }
+
+    fn queued(&self, persistence: &Persistence, saving: &Saving) -> Vec<Arc<JournaledCall>> {
+        let mut latest = match saving {
             Saving::Unsaved => self.status(|status| {
                 status
                     .calls
@@ -1403,74 +1747,32 @@ impl CellRecord {
                 _ => drop(latest.insert(call.id, call)),
             }
         }
-        let calls: Vec<_> = latest.into_values().collect();
+        latest.into_values().collect()
+    }
+
+    async fn save_update(
+        &self,
+        persistence: &Persistence,
+        saving: &mut Saving,
+        calls: Vec<Arc<JournaledCall>>,
+    ) -> Saved {
         let (from, seq) = match &*saving {
-            Saving::Stopped => return Ok(()),
-            Saving::Failed => return Err(SAVE_FAILED.to_owned()),
-            Saving::Unsaved => (0, 0),
             Saving::Saved {
                 persisted,
                 next_seq,
                 ..
             } => (*persisted, *next_seq),
+            _ => (0, 0),
         };
-        if self.status(|status| status.life.replaying()) {
-            return Ok(());
-        }
-        let entries = self.journal.entries_from(from);
-        let Some(entries) = entries else {
-            *saving = Saving::Stopped;
-            persistence
-                .sink
-                .forget(&self.session_id, self.cell_id)
-                .await;
-            return Ok(());
+        let Some(entries) = self.journal.entries_from(from) else {
+            return self.overflowed(persistence, saving).await;
         };
-        let (observer_call_id, observer_yield_ms, observer_since_ms, content_returned) = self
-            .status(|status| {
-                (
-                    status.observer_call_id.clone(),
-                    status.observer_yield_ms,
-                    status.observer_since_ms,
-                    status.content_returned,
-                )
-            });
-        let mut marks = match &*saving {
-            Saving::Saved {
-                calls: saved,
-                observer_call_id: saved_observer,
-                observer_yield_ms: saved_yield,
-                observer_since_ms: saved_since,
-                content_returned: saved_content,
-                ..
-            } => {
-                if entries.is_empty()
-                    && *saved_observer == observer_call_id
-                    && *saved_yield == observer_yield_ms
-                    && *saved_since == observer_since_ms
-                    && *saved_content == content_returned
-                    && calls
-                        .iter()
-                        .all(|call| saved.get(&call.id) == Some(&call_mark(&call.state)))
-                {
-                    return Ok(());
-                }
-                saved.clone()
-            }
-            _ => nanocode_sync::OrdMap::new(),
+        let observed = self.observed();
+        let Some(mut marks) = changed_marks(saving, &entries, &observed, &calls) else {
+            return Ok(());
         };
         marks.extend(calls.iter().map(|call| (call.id, call_mark(&call.state))));
-        let header = matches!(*saving, Saving::Unsaved).then(|| CellJournalHeader {
-            version: CELL_JOURNAL_VERSION,
-            origin_call_id: self.origin_call_id.clone(),
-            script: self.script.clone(),
-            tools: journal_tools(&self.tools),
-            stored: self.stored_json(),
-            started_at_ms: self.started_at_ms,
-            prelude: self.prelude,
-            yield_time_ms: self.yield_time_ms,
-            max_output_tokens: self.max_output_tokens,
-        });
+        let header = matches!(*saving, Saving::Unsaved).then(|| self.header());
         let persisted = from + entries.len();
         let update = CellJournalUpdate {
             session_id: self.session_id.clone(),
@@ -1480,10 +1782,10 @@ impl CellRecord {
             entries_from: from,
             entries,
             calls,
-            observer_call_id: observer_call_id.clone(),
-            observer_yield_ms,
-            observer_since_ms,
-            content_returned,
+            observer_call_id: observed.call_id.clone(),
+            observer_yield_ms: observed.yield_ms,
+            observer_since_ms: observed.since_ms,
+            content_returned: observed.content_returned,
             finished: false,
         };
         match persistence.sink.save(update).await {
@@ -1492,22 +1794,112 @@ impl CellRecord {
                     persisted,
                     next_seq: seq + 1,
                     calls: marks,
-                    observer_call_id,
-                    observer_yield_ms,
-                    observer_since_ms,
-                    content_returned,
+                    observer_call_id: observed.call_id,
+                    observer_yield_ms: observed.yield_ms,
+                    observer_since_ms: observed.since_ms,
+                    content_returned: observed.content_returned,
                 };
+                Ok(())
+            }
+            Err(error) => self.save_failed(persistence, saving, error).await,
+        }
+    }
+
+    async fn overflowed(&self, persistence: &Persistence, saving: &mut Saving) -> Saved {
+        if crate::sim::mutated(crate::sim::Mutation::OverflowForgets) {
+            *saving = Saving::Stopped;
+            persistence
+                .sink
+                .forget(&self.session_id, self.cell_id)
+                .await;
+            return Ok(());
+        }
+        self.drop_journal(saving).await
+    }
+
+    async fn drop_journal(&self, saving: &mut Saving) -> Saved {
+        let observer_call_id = self.observer();
+        match self.mark(observer_call_id.clone()).await {
+            Ok(()) => {
+                *saving = Saving::Dropped { observer_call_id };
                 Ok(())
             }
             Err(error) => {
                 self.unsaved(&error);
-                *saving = Saving::Failed;
-                persistence
-                    .sink
-                    .forget(&self.session_id, self.cell_id)
-                    .await;
+                *saving = Saving::Unmarked;
                 Err(error)
             }
+        }
+    }
+
+    async fn save_failed(
+        &self,
+        persistence: &Persistence,
+        saving: &mut Saving,
+        error: String,
+    ) -> Saved {
+        self.unsaved(&error);
+        let observer_call_id = self.observer();
+        if crate::sim::mutated(crate::sim::Mutation::FailedSaveForgets) {
+            *saving = Saving::Failed { observer_call_id };
+            persistence
+                .sink
+                .forget(&self.session_id, self.cell_id)
+                .await;
+            return Err(error);
+        }
+        *saving = Saving::Unmarked;
+        if self.mark(observer_call_id.clone()).await.is_ok() {
+            *saving = Saving::Failed { observer_call_id };
+        }
+        Err(error)
+    }
+
+    async fn remark(&self, saving: &mut Saving) -> Saved {
+        let skipped = matches!(*saving, Saving::Unmarked)
+            && crate::sim::mutated(crate::sim::Mutation::UnmarkedSkipsMarker);
+        if !skipped {
+            let observer_call_id = self.observer();
+            *saving = match self.mark(observer_call_id.clone()).await {
+                Ok(()) => Saving::Failed { observer_call_id },
+                Err(_) => Saving::Unmarked,
+            };
+        }
+        Err(SAVE_FAILED.to_owned())
+    }
+
+    async fn discard(&self, saving: &mut Saving) {
+        let Some(persistence) = &self.persistence else {
+            return;
+        };
+        let observer_call_id = self.observer();
+        let kept = match &*saving {
+            Saving::Unsaved => persistence.restored(),
+            Saving::Saved { .. } | Saving::Unmarked => true,
+            Saving::Dropped {
+                observer_call_id: marked,
+            }
+            | Saving::Failed {
+                observer_call_id: marked,
+            } => *marked != observer_call_id,
+            Saving::Stopped => return,
+        };
+        if !kept {
+            *saving = Saving::Stopped;
+            return;
+        }
+        if crate::sim::mutated(crate::sim::Mutation::AbandonForgetsJournal) {
+            *saving = Saving::Stopped;
+            persistence
+                .sink
+                .forget(&self.session_id, self.cell_id)
+                .await;
+            return;
+        }
+        *saving = Saving::Unmarked;
+        match self.mark(observer_call_id).await {
+            Ok(()) => *saving = Saving::Stopped,
+            Err(error) => self.unsaved(&error),
         }
     }
 
@@ -1573,12 +1965,16 @@ impl CellRecord {
         self.persist(Vec::new()).await;
     }
 
-    async fn mark_finished(self: &Arc<Self>) {
+    async fn mark_finished(self: &Arc<Self>, replaying: bool) {
         let Some(persistence) = &self.persistence else {
             return;
         };
-        let marked = persistence.save(SavingJob::Finish(Arc::clone(self))).await;
-        if let Err(error) = marked {
+        let job = if replaying {
+            SavingJob::Drop(Arc::clone(self))
+        } else {
+            SavingJob::Finish(Arc::clone(self))
+        };
+        if let Err(error) = persistence.save(job).await {
             self.unfinished(&error);
         }
     }
@@ -1592,62 +1988,105 @@ impl CellRecord {
         );
     }
 
+    fn finished_update(&self, saving: &Saving, restored: bool) -> Option<CellJournalUpdate> {
+        let (from, seq, header, observed) = match saving {
+            Saving::Saved {
+                persisted,
+                next_seq,
+                observer_call_id,
+                observer_yield_ms,
+                observer_since_ms,
+                content_returned,
+                ..
+            } => {
+                let observed = Observed {
+                    call_id: observer_call_id.clone(),
+                    yield_ms: *observer_yield_ms,
+                    since_ms: *observer_since_ms,
+                    content_returned: *content_returned,
+                };
+                (*persisted, *next_seq, None, observed)
+            }
+            Saving::Unsaved if restored => (0, 0, Some(self.header()), self.observed()),
+            _ => return None,
+        };
+        let entries = self.journal.entries_from(from)?;
+        Some(CellJournalUpdate {
+            session_id: self.session_id.clone(),
+            cell_id: self.cell_id,
+            seq,
+            header,
+            entries_from: from,
+            entries,
+            calls: Vec::new(),
+            observer_call_id: observed.call_id,
+            observer_yield_ms: observed.yield_ms,
+            observer_since_ms: observed.since_ms,
+            content_returned: observed.content_returned,
+            finished: true,
+        })
+    }
+
     async fn save_finished(&self, saving: &mut Saving) {
         let Some(persistence) = &self.persistence else {
             return;
         };
-        let Saving::Saved {
-            persisted,
-            next_seq,
-            observer_call_id,
-            observer_yield_ms,
-            observer_since_ms,
-            content_returned,
-            ..
-        } = &*saving
-        else {
+        let observer_call_id = self.observer();
+        let dropped = matches!(*saving, Saving::Dropped { .. });
+        let stale = match &*saving {
+            Saving::Saved { .. } | Saving::Unmarked => true,
+            Saving::Unsaved => persistence.restored(),
+            Saving::Dropped {
+                observer_call_id: marked,
+            }
+            | Saving::Failed {
+                observer_call_id: marked,
+            } => *marked != observer_call_id,
+            Saving::Stopped => false,
+        };
+        if !stale {
+            if dropped {
+                *saving = Saving::Stopped;
+            }
             return;
-        };
-        let Some(entries) = self.journal.entries_from(*persisted) else {
-            return;
-        };
-        let update = CellJournalUpdate {
-            session_id: self.session_id.clone(),
-            cell_id: self.cell_id,
-            seq: *next_seq,
-            header: None,
-            entries_from: *persisted,
-            entries,
-            calls: Vec::new(),
-            observer_call_id: observer_call_id.clone(),
-            observer_yield_ms: *observer_yield_ms,
-            observer_since_ms: *observer_since_ms,
-            content_returned: *content_returned,
-            finished: true,
-        };
-        if let Err(error) = persistence.sink.save(update).await {
-            self.unfinished(&error);
         }
-        *saving = Saving::Stopped;
+        if let Some(update) = self.finished_update(saving, persistence.restored()) {
+            match persistence.sink.save(update).await {
+                Ok(()) => {
+                    *saving = Saving::Stopped;
+                    return;
+                }
+                Err(error) => self.unfinished(&error),
+            }
+        }
+        match self.mark(observer_call_id).await {
+            Ok(()) => *saving = Saving::Stopped,
+            Err(error) => {
+                self.unfinished(&error);
+                *saving = if dropped {
+                    Saving::Stopped
+                } else {
+                    Saving::Unmarked
+                };
+            }
+        }
     }
 
-    pub(super) fn forget(self: &Arc<Self>) {
-        if self.persistence.is_none() {
-            return;
+    pub(super) fn forget(self: &Arc<Self>) -> Option<CellJournals> {
+        let persistence = self.persistence.as_ref()?;
+        if let Err(error) = persistence.queue(SavingJob::Drop(Arc::clone(self))) {
+            self.unsaved(&error);
         }
-        let record = Arc::clone(self);
-        super::spawn(async move {
-            let Some(persistence) = &record.persistence else {
-                return;
-            };
-            if let Err(error) = persistence.stop().await {
-                record.unsaved(&error);
-            }
-            persistence
-                .sink
-                .forget(&record.session_id, record.cell_id)
-                .await;
+        if !persistence.restored() && self.ungated() {
+            return None;
+        }
+        persistence.journals.retire(&RetiredCell {
+            session_id: self.session_id.clone(),
+            cell_id: self.cell_id,
+            sink: Arc::clone(&persistence.sink),
+            saving: persistence.saving.get().cloned(),
         });
+        Some(persistence.journals.clone())
     }
 
     fn snapshot(&self) -> Option<CellJournal> {

@@ -240,7 +240,7 @@ const fn writing(slot: &mut Session) -> Session {
 }
 
 fn keeps_head() -> bool {
-    nanocode_durability::sim::mutated(nanocode_durability::sim::Mutation::CellJournalKeepsHead)
+    crate::sim::mutated(crate::sim::Mutation::CellJournalKeepsHead)
 }
 
 async fn replace(
@@ -307,80 +307,92 @@ fn blanked(cell_id: u64, cell: Cell) -> Vec<StoreRecord> {
         .collect()
 }
 
+fn settlement(update: &CellJournalUpdate) -> Settle {
+    let dropped =
+        update.is_dropped() && !crate::sim::mutated(crate::sim::Mutation::DroppedMarkerOrdered);
+    let completed = update
+        .calls
+        .iter()
+        .all(|call| matches!(call.state, JournaledCallState::Completed { .. }));
+    if dropped || !completed {
+        Settle::Durable
+    } else {
+        Settle::Ordered
+    }
+}
+
+async fn append(
+    store: &SharedStore,
+    session: &mut Session,
+    update: CellJournalUpdate,
+    catalog: Option<Result<EncodedPayload, String>>,
+    settle: Settle,
+) -> Result<(), String> {
+    let (owned, cells, catalogs, stored) = owned(store, &update.session_id, session).await?;
+    let mut records = Vec::new();
+    let (mut keys, catalog) = match catalog {
+        Some(catalog) => {
+            if let Some(replaced) = cells.remove(&update.cell_id) {
+                records.extend(blanked(update.cell_id, replaced));
+            }
+            let mut catalog = catalog?;
+            if catalogs.insert(catalog.key().to_owned()) {
+                let mut pooled = Vec::new();
+                catalog.stage(&mut pooled);
+                store
+                    .pool(&state_id(&update.session_id), pooled)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            (Vec::new(), Some(catalog.key().to_owned()))
+        }
+        None => match cells.remove(&update.cell_id) {
+            Some(Cell::Chained(keys)) => (keys, None),
+            Some(Cell::Numbered(_)) | None => {
+                return Err(format!(
+                    "cell {} has no journal to continue",
+                    update.cell_id
+                ));
+            }
+        },
+    };
+    let (session_id, cell_id) = (update.session_id.clone(), update.cell_id);
+    let mut link = EncodedPayload::encode(&Link {
+        previous: keys.last().cloned(),
+        catalog,
+        update,
+    })
+    .map_err(|error| error.to_string())?;
+    keys.push(link.key().to_owned());
+    link.stage(&mut records);
+    cells.insert(cell_id, Cell::Chained(keys));
+    replace(
+        store,
+        &session_id,
+        owned,
+        cells,
+        stored.as_deref(),
+        &records,
+        settle,
+    )
+    .await
+}
+
 impl CellJournalSink for DurableCellJournals {
     fn save(&self, mut update: CellJournalUpdate) -> HostFuture<'static, Result<(), String>> {
         let store = self.store.clone();
         let sessions = Arc::clone(&self.sessions);
+        let settle = settlement(&update);
         let catalog = update
             .header
             .as_mut()
             .map(|header| Self::catalog(&std::mem::take(&mut header.tools)));
-        let settle = if update
-            .calls
-            .iter()
-            .all(|call| matches!(call.state, JournaledCallState::Completed { .. }))
-        {
-            Settle::Ordered
-        } else {
-            Settle::Durable
-        };
         Box::pin(async move {
             let session = session(&sessions, &update.session_id)?;
             let ran = session.run(move |slot| {
                 Box::pin(async move {
                     let mut session = writing(slot);
-                    let saved = async {
-                        let (owned, cells, catalogs, stored) =
-                            owned(&store, &update.session_id, &mut session).await?;
-                        let mut records = Vec::new();
-                        let (mut keys, catalog) = match catalog {
-                            Some(catalog) => {
-                                if let Some(replaced) = cells.remove(&update.cell_id) {
-                                    records.extend(blanked(update.cell_id, replaced));
-                                }
-                                let mut catalog = catalog?;
-                                if catalogs.insert(catalog.key().to_owned()) {
-                                    let mut pooled = Vec::new();
-                                    catalog.stage(&mut pooled);
-                                    store
-                                        .pool(&state_id(&update.session_id), pooled)
-                                        .await
-                                        .map_err(|error| error.to_string())?;
-                                }
-                                (Vec::new(), Some(catalog.key().to_owned()))
-                            }
-                            None => match cells.remove(&update.cell_id) {
-                                Some(Cell::Chained(keys)) => (keys, None),
-                                Some(Cell::Numbered(_)) | None => {
-                                    return Err(format!(
-                                        "cell {} has no journal to continue",
-                                        update.cell_id
-                                    ));
-                                }
-                            },
-                        };
-                        let (session_id, cell_id) = (update.session_id.clone(), update.cell_id);
-                        let mut link = EncodedPayload::encode(&Link {
-                            previous: keys.last().cloned(),
-                            catalog,
-                            update,
-                        })
-                        .map_err(|error| error.to_string())?;
-                        keys.push(link.key().to_owned());
-                        link.stage(&mut records);
-                        cells.insert(cell_id, Cell::Chained(keys));
-                        replace(
-                            &store,
-                            &session_id,
-                            owned,
-                            cells,
-                            stored.as_deref(),
-                            &records,
-                            settle,
-                        )
-                        .await
-                    }
-                    .await;
+                    let saved = append(&store, &mut session, update, catalog, settle).await;
                     if saved.is_ok() || keeps_head() {
                         *slot = session;
                     }
@@ -440,6 +452,14 @@ impl CellJournalSink for DurableCellJournals {
     }
 
     fn load(&self, session_id: &str) -> HostFuture<'static, Result<Vec<CellJournal>, String>> {
+        let loading = self.load_for_recovery(session_id);
+        Box::pin(async move { loading.await.map(|(cells, _)| cells) })
+    }
+
+    fn load_for_recovery(
+        &self,
+        session_id: &str,
+    ) -> HostFuture<'static, Result<(Vec<CellJournal>, bool), String>> {
         let store = self.store.clone();
         let sessions = Arc::clone(&self.sessions);
         let session_id = session_id.to_owned();
@@ -481,8 +501,9 @@ async fn load(
     store: SharedStore,
     session_id: String,
     session: &mut Session,
-) -> Result<Vec<CellJournal>, String> {
-    let (_, cells, _, _) = owned(&store, &session_id, session).await?;
+) -> Result<(Vec<CellJournal>, bool), String> {
+    let (owned, cells, _, _) = owned(&store, &session_id, session).await?;
+    let pristine = owned.state.payload.is_none();
     let state = state_id(&session_id);
     let mut journals = Vec::new();
     for (cell_id, cell) in cells.iter() {
@@ -533,7 +554,7 @@ async fn load(
         }
         journals.extend(CellJournal::fold(updates));
     }
-    Ok(journals)
+    Ok((journals, pristine))
 }
 
 async fn save_stored(

@@ -10,11 +10,12 @@ use std::{
 };
 
 use nanocode::{
-    Agent, Claude, ClaudeClient, DurableAgentExt, ForkRequest, PromptRequest, SessionCheckpoint,
-    Thinking,
+    Agent, Claude, ClaudeClient, ClaudeHarness, DurableAgentExt, ForkRequest, HarnessFamily,
+    ModelSelection, Nanocode, PromptRequest, SessionCheckpoint, Thinking,
     claude::{
-        ClaudeToolReply, ClaudeTools, ThinkingRetention as ClaudeThinkingRetention, ToolDefinition,
-        ToolResultContent,
+        ClaudeHookFuture, ClaudeLifecycleEvent, ClaudeLifecycleInvocation, ClaudeLifecycleOutcome,
+        ClaudeToolDecision, ClaudeToolHooks, ClaudeToolInvocation, ClaudeToolReply, ClaudeTools,
+        ThinkingRetention as ClaudeThinkingRetention, ToolDefinition, ToolResultContent,
         durability::ClaudeExtract,
         transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     },
@@ -2137,6 +2138,156 @@ fn check_compaction_effort_updates(
     Ok(())
 }
 
+// 13b. claude_compaction_drops_steer (CompactionDropsSteer)
+fn check_compaction_keeps_steer(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let clock = Clock::new();
+    let steer = format!("STEERMARK keep the second ledger {seed}");
+
+    let wires = run_sync(seed, "claude_compaction_steer", &clock, {
+        let clock = Arc::clone(&clock);
+        let steer = steer.clone();
+        async move {
+            let calls = Arc::new(AtomicU64::new(0));
+            let transport = MockTransport::dynamic(&clock, move |idx, req| {
+                let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+                if parsed.get("compaction").is_some() {
+                    return ScriptedReply::Sse {
+                        status: 400,
+                        body: json!({
+                            "type": "error",
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "compaction parameter is not supported"
+                            }
+                        })
+                        .to_string(),
+                    };
+                }
+                match calls.fetch_add(1, Ordering::AcqRel) {
+                    0 => ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_tool_use(
+                            "msg_cs_1",
+                            MODEL_OPUS,
+                            None,
+                            "toolu_cs_hold",
+                            "hold",
+                            &json!({}),
+                        )
+                        .replace("\"input_tokens\":180", "\"input_tokens\":18500"),
+                    },
+                    1 => ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text(
+                            "msg_cs_compact",
+                            MODEL_OPUS,
+                            "<summary>compacted history</summary>",
+                            18_600,
+                            40,
+                        ),
+                    },
+                    _ => ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text(&format!("msg_cs_{idx}"), MODEL_OPUS, "cs_ok", 600, 20),
+                    },
+                }
+            });
+
+            let entered = Arc::new(nanocode_sync::Signal::new());
+            let release = Arc::new(nanocode_sync::Signal::new());
+            let def = ToolDefinition {
+                name: "hold".into(),
+                description: "waits until released".into(),
+                input_schema: json!({ "type": "object" }).into(),
+                strict: None,
+                defer_loading: false,
+                cache_control: None,
+            };
+            let (agent, _events) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                MODEL_OPUS,
+            )
+            .context_window_tokens(20_000)
+            .auto_compact_window_tokens(10_000)
+            .tools_factory({
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                move |_| {
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    Ok(ClaudeTools::new().tool_with_context(
+                        def.clone(),
+                        move |_input: Value, _inv| {
+                            let entered = Arc::clone(&entered);
+                            let release = Arc::clone(&release);
+                            async move {
+                                entered.fire();
+                                release.wait().await;
+                                Ok(ClaudeToolReply::success(ToolResultContent::Text(
+                                    "held".to_owned(),
+                                )))
+                            }
+                        },
+                    ))
+                }
+            })
+            .build()
+            .map_err(|err| format!("build compaction steer agent: {err}"))?;
+
+            let turn = agent
+                .prompt(PromptRequest::new(format!("cs1-{seed}")))
+                .await
+                .map_err(|err| format!("prompt submit failed: {err}"))?;
+            entered.wait().await;
+            turn.control()
+                .steer(steer.as_str())
+                .await
+                .map_err(|err| format!("steer during hold: {err}"))?;
+            release.fire();
+            turn.result()
+                .await
+                .map_err(|err| format!("prompt turn failed: {err}"))?;
+
+            Ok(transport.captured())
+        }
+    })?;
+
+    let parsed: Vec<Value> = wires
+        .iter()
+        .filter_map(|w| parse_wire(&w.body, "cs_req").ok())
+        .filter(|v| v.get("compaction").is_none())
+        .collect();
+    let compacted = parsed
+        .iter()
+        .position(|v| {
+            messages_contain_text(v, "summary") && messages_contain_text(v, &format!("cs1-{seed}"))
+        })
+        .ok_or_else(|| {
+            format!(
+                "claude_compaction_steer: did not observe an in-turn compaction request (captured {} requests)",
+                wires.len()
+            )
+        })?;
+    let after = parsed.get(compacted + 1).ok_or_else(|| {
+        "claude_compaction_steer: the turn sent no request after compacting".to_owned()
+    })?;
+    if !messages_contain_text(after, &steer) {
+        return Err(
+            "claude_compaction_drops_steer: a steer read at the compaction boundary is missing from the first request after compaction"
+                .to_owned(),
+        );
+    }
+
+    record_wires(digest, &wires);
+    stats.claude_checks += 1;
+    stats.compactions += 1;
+    Ok(())
+}
+
 // 14. claude_compaction_rewrites_cached_media (CompactionRewritesCachedMedia)
 fn check_compaction_cached_media(
     seed: u64,
@@ -2534,12 +2685,205 @@ fn check_blob_image_eviction(
     Ok(())
 }
 
+struct FallbackProvider;
+
+impl nanocode_tool_host::runtime::DynamicToolProvider for FallbackProvider {
+    fn code_mode_tool_summaries(&self) -> Vec<(String, String)> {
+        vec![("provider_lookup".into(), "Find an item.".into())]
+    }
+}
+
+fn check_direct_fallback_wire(seed: u64) -> Result<(), String> {
+    let clock = Clock::new();
+    let requests = run_sync(seed, "claude_direct_fallback", &clock, async {
+        let transport = MockTransport::scripted(
+            &clock,
+            vec![ScriptedReply::Sse {
+                status: 200,
+                body: sse_text("msg_direct_fallback", MODEL_SONNET, "done", 100, 10),
+            }],
+        );
+        let client = sim_client(Arc::clone(&transport), "http://claude.sim")?;
+        let runtime = Nanocode::builder()
+            .workspace(std::env::temp_dir())
+            .runner_management(false)
+            .without_cua()
+            .gates(gate_facts(&Arc::new(MemoryGates::new()), Vec::new()))
+            .tool_provider(FallbackProvider)
+            .claude(ClaudeHarness::new(client).direct_tools_with_code_fallback_for(|_| true))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let (agent, events) = runtime
+            .spawn()
+            .harness_model(ModelSelection::new(HarnessFamily::Claude, MODEL_SONNET))
+            .build()
+            .await
+            .map_err(|error| error.to_string())?;
+        drop(events);
+        let _ = run_prompt(&agent, PromptRequest::new("Inspect the workspace.")).await?;
+        agent.shutdown().await.map_err(|error| error.to_string())?;
+        Ok(transport.captured())
+    })?;
+    let [request] = requests.as_slice() else {
+        return Err(format!(
+            "expected one fallback request, got {}",
+            requests.len()
+        ));
+    };
+    let wire = parse_wire(&request.body, "claude direct fallback")?;
+    let tools = wire["tools"]
+        .as_array()
+        .ok_or_else(|| "missing tools".to_owned())?;
+    let names = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect::<Vec<_>>();
+    let exec = names.iter().position(|name| *name == "exec");
+    if ["Bash", "Read", "Edit", "Write", "WebSearch", "WebFetch"]
+        .iter()
+        .any(|native| {
+            names
+                .iter()
+                .position(|name| name == native)
+                .zip(exec)
+                .is_none_or(|(direct, exec)| direct >= exec)
+        })
+        || !names.contains(&"wait")
+        || names.contains(&"provider_lookup")
+    {
+        return Err(format!("incorrect Claude fallback catalog: {names:?}"));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct CompactHook(Atom<Option<String>>);
+
+impl ClaudeToolHooks for CompactHook {
+    fn handles_lifecycle(&self, event: &ClaudeLifecycleEvent) -> bool {
+        matches!(event, ClaudeLifecycleEvent::PreCompact { .. })
+    }
+
+    fn lifecycle<'a>(
+        &'a self,
+        invocation: &'a ClaudeLifecycleInvocation,
+    ) -> ClaudeHookFuture<'a, Result<ClaudeLifecycleOutcome, String>> {
+        Box::pin(async move {
+            if let ClaudeLifecycleEvent::PreCompact {
+                custom_instructions,
+                ..
+            } = &invocation.event
+            {
+                self.0.set(Some(custom_instructions.clone()));
+            }
+            Ok(ClaudeLifecycleOutcome::default())
+        })
+    }
+
+    fn before<'a>(
+        &'a self,
+        _name: &'a str,
+        _input: &'a Value,
+        _invocation: &'a ClaudeToolInvocation,
+    ) -> ClaudeHookFuture<'a, Result<ClaudeToolDecision, String>> {
+        Box::pin(async { Ok(ClaudeToolDecision::Allow) })
+    }
+}
+
+fn check_manual_compaction_instructions(seed: u64) -> Result<(), String> {
+    let clock = Clock::new();
+    run_sync(seed, "claude_manual_compaction_instructions", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let transport = MockTransport::scripted(
+                &clock,
+                vec![
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_manual_intro", MODEL_SONNET, "ok", 120, 16),
+                    },
+                    ScriptedReply::Sse {
+                        status: 400,
+                        body: json!({
+                            "type": "error",
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "compaction parameter is not supported"
+                            }
+                        })
+                        .to_string(),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_manual_summary", MODEL_SONNET, "a summary", 120, 16),
+                    },
+                ],
+            );
+            let hook = Arc::new(CompactHook::default());
+            let (agent, _) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                MODEL_SONNET,
+            )
+            .tool_hooks(hook.clone())
+            .build()
+            .map_err(|err| err.to_string())?;
+            let instructions = format!("Prioritize the project milestones for sample {seed}.");
+            run_prompt(&agent, PromptRequest::new("The first milestone is a demo.")).await?;
+            agent
+                .compact_with(&instructions)
+                .await
+                .map_err(|err| err.to_string())?;
+            if hook.0.get().as_deref() != Some(instructions.as_str()) {
+                return Err("PreCompact did not receive the summary instructions".to_owned());
+            }
+            run_prompt(
+                &agent,
+                PromptRequest::new("Continue with the next milestone."),
+            )
+            .await?;
+            check_manual_compaction_wire(&transport.captured(), &instructions)
+        }
+    })
+}
+
+fn check_manual_compaction_wire(
+    captured: &[CapturedRequest],
+    instructions: &str,
+) -> Result<(), String> {
+    let [_, server, fallback, next] = captured else {
+        return Err(format!(
+            "manual compaction expected four requests, got {}",
+            captured.len()
+        ));
+    };
+    let server = parse_wire(&server.body, "manual compaction server")?;
+    if !server["compaction"]["instructions"]
+        .as_str()
+        .is_some_and(|prompt| prompt.contains(instructions) && prompt.contains("<summary>"))
+    {
+        return Err("server compaction did not receive the full summary prompt".to_owned());
+    }
+    let fallback = parse_wire(&fallback.body, "manual compaction fallback")?;
+    if !messages_contain_text(&fallback, instructions) {
+        return Err("fallback compaction did not receive the summary instructions".to_owned());
+    }
+    let next = parse_wire(&next.body, "first turn after manual compaction")?;
+    if messages_contain_text(&next, instructions) {
+        return Err("summary instructions leaked into a subsequent turn".to_owned());
+    }
+    Ok(())
+}
+
 pub fn run(
     seed: u64,
     _mutation: PromptCacheMutation,
     stats: &mut PromptCacheStats,
     digest: &mut u64,
 ) -> Result<(), String> {
+    check_manual_compaction_instructions(seed)?;
+    stats.claude_checks += 1;
+    stats.compactions += 1;
+    check_direct_fallback_wire(seed)?;
     check_folded_cache_ttl(seed, stats, digest)?;
     check_folded_requested_at(seed, stats, digest)?;
     check_folded_prefix(seed, stats, digest)?;
@@ -2553,6 +2897,7 @@ pub fn run(
     check_openai_message_id_stability(seed, stats, digest)?;
     check_openai_fork_cache_key(seed, stats, digest)?;
     check_compaction_effort_updates(seed, stats, digest)?;
+    check_compaction_keeps_steer(seed, stats, digest)?;
     check_compaction_cached_media(seed, stats, digest)?;
     check_tool_schema_canonicalization(seed, stats, digest)?;
     check_blob_image_eviction(seed, stats, digest)?;

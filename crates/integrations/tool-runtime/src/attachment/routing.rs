@@ -406,7 +406,7 @@ impl Tool for RemoteOnlyTool {
 fn cua(name: &str) -> bool {
     matches!(
         name,
-        "desktop" | "desktop_interrupt"
+        "desktop" | "desktop_interrupt" | "mcp__cua_repl__js" | "mcp__cua_repl__js_reset"
     )
 }
 
